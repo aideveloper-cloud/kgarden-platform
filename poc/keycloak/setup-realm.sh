@@ -55,7 +55,7 @@ client() { # clientId name redirect-uri... ; prints its secret
 }
 setenv KC_ERPNEXT_CLIENT_SECRET "$(client erpnext 'ERPNext (local dev)' 'http://erp.localhost:8000/api/method/frappe.integrations.oauth2_logins.custom/keycloak')"
 setenv KC_CERP_CLIENT_SECRET "$(client constructionerp 'ConstructionERP (local dev)' 'http://127.0.0.1:5173/auth/oidc/callback' 'http://localhost:5173/auth/oidc/callback')"
-setenv KC_CARBON_CLIENT_SECRET "$(client carbon 'Carbon CE (test)' 'https://api.carbon.localhost/auth/v1/callback')"
+setenv KC_CARBON_CLIENT_SECRET "$(client carbon 'Carbon CE (test)' 'http://api.carbon.localhost:8086/auth/v1/callback')"
 setenv KC_OPENBOXES_CLIENT_SECRET "$(client openboxes 'OpenBoxes (test)' 'http://localhost:8022/openboxes/auth/login')"
 echo "clients erpnext, constructionerp, carbon, openboxes ready"
 

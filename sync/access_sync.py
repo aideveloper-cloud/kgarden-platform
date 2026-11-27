@@ -37,8 +37,9 @@ TEAMS = ["ทีมบัญชี", "ทีมก่อสร้าง", "ท�
 APP_CLIENTS = {"ERPNEXT": "erpnext", "CERP": "constructionerp", "OPENBOXES": "openboxes", "CARBON": "carbon"}
 # KG role -> OpenBoxes role (ids seeded by OpenBoxes: 1 Admin, 2 Manager, 3 Browser, 4 Assistant)
 OPENBOXES_ROLES = {"operator": "4", "supervisor": "2", "admin": "1", "superadmin": "1"}
-# Teams whose people need an OpenBoxes account (same as their Keycloak group roles).
+# Teams whose people need an OpenBoxes / Carbon account (same as their Keycloak group roles).
 OPENBOXES_TEAMS = {"ทีมคลัง", "ผู้ดูแลระบบ"}
+CARBON_TEAMS = {"ทีมผลิต", "ผู้ดูแลระบบ"}
 SOURCE = "erpnext"
 
 
@@ -161,7 +162,10 @@ class Http:
     def __init__(self, base: str, headers: dict | None = None, cookies: bool = False):
         self.base = base.rstrip("/")
         self.headers = headers or {}
-        handlers = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())] if cookies else []
+        policy = http.cookiejar.DefaultCookiePolicy()
+        # Test stacks run on http://*.localhost, which browsers treat as secure; send Secure cookies there too.
+        policy.return_ok_secure = lambda cookie, request: True
+        handlers = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar(policy))] if cookies else []
         self.opener = urllib.request.build_opener(*handlers)
 
     def call(self, method: str, path: str, body=None, form: dict | None = None, ok=(200, 201, 204, 302)):
@@ -311,6 +315,52 @@ class OpenBoxes:
             raise RuntimeError(f"OpenBoxes did not update user {user_id} (ended at {url})")
 
 
+class Carbon:
+    """Carbon CE has no API for this (API keys are Enterprise), so the sync works like a person:
+    it signs in as its own Carbon admin and uses Carbon's invite form, which runs Carbon's own
+    inviteEmployee. The sign-in is minted with the stack's service-role key (GoTrue admin: magic link,
+    verified at once) and turned into a Carbon session by Carbon's /callback. Reading who exists uses
+    the same key on the REST API (read only).
+
+    Carbon CE has a single employee type ("Admin"); custom types and per-person permissions are an
+    Enterprise feature, so every invited person is an Admin in Carbon CE. Keycloak's team gate still
+    decides who may open Carbon at all."""
+
+    def __init__(self):
+        self.api = env("CARBON_API_URL").rstrip("/")
+        self.key = env("CARBON_SERVICE_ROLE_KEY")
+        admin = env("CARBON_ADMIN_EMAIL")
+        gt = Http(self.api, {"apikey": self.key, "Authorization": f"Bearer {self.key}"})
+        _, link, _ = gt.call("POST", "/auth/v1/admin/generate_link", {"type": "magiclink", "email": admin})
+        _, session, _ = gt.call("POST", "/auth/v1/verify", {"type": "magiclink", "token_hash": link["hashed_token"]})
+        self.erp = Http(env("CARBON_URL").rstrip("/"), cookies=True)
+        status, _, url = self.erp.call("POST", "/callback", form={
+            "refreshToken": session["refresh_token"], "userId": session["user"]["id"], "redirectTo": "/"})
+        if "/login" in url:
+            sys.exit("Carbon refused the sync account's session")
+        self.rest = Http(self.api + "/rest/v1", {"apikey": self.key, "Authorization": f"Bearer {self.key}"})
+
+    def emails(self) -> set:
+        _, rows, _ = self.rest.call("GET", "/user?select=email")
+        return {(r.get("email") or "").lower() for r in rows}
+
+    def defaults(self) -> tuple:
+        _, types, _ = self.rest.call("GET", "/employeeType?select=id,name&order=name")
+        _, locs, _ = self.rest.call("GET", "/location?select=id,name&order=name")
+        if not types or not locs:
+            sys.exit("Carbon has no employee type or location yet (finish onboarding first)")
+        etype = next((t["id"] for t in types if t["name"] == os.environ.get("CARBON_EMPLOYEE_TYPE", "Admin")), types[0]["id"])
+        loc = next((l["id"] for l in locs if l["name"] == os.environ.get("CARBON_LOCATION", "")), locs[0]["id"])
+        return etype, loc
+
+    def invite(self, p: Person, etype: str, loc: str) -> None:
+        _, _, url = self.erp.call("POST", "/x/users/employees/new", form={
+            "email": p.email, "firstName": p.first_name or p.code, "lastName": p.last_name or "-",
+            "employeeType": etype, "locationId": loc})
+        if "/employees/new" in url or "/login" in url:
+            raise RuntimeError(f"Carbon did not invite {p.code} (ended at {url})")
+
+
 # ---------------------------------------------------------------- run
 
 def run(dry_run: bool, password_file: str) -> int:
@@ -348,6 +398,16 @@ def run(dry_run: bool, password_file: str) -> int:
             print(f"  openboxes create {p.code}")
     else:
         ob_new = []
+    cb_people = [p for p in people if p.team in CARBON_TEAMS and p.enabled and p.email]
+    cb = None
+    if cb_people and os.environ.get("CARBON_URL"):
+        cb = Carbon()
+        known = cb.emails()
+        cb_new = [p for p in cb_people if p.email not in known]
+        for p in cb_new:
+            print(f"  carbon invite {p.code} ({p.email}) as {os.environ.get('CARBON_EMPLOYEE_TYPE', 'Admin')}")
+    else:
+        cb_new = []
     if dry_run:
         print("dry run: nothing changed")
         return 0
@@ -388,6 +448,10 @@ def run(dry_run: bool, password_file: str) -> int:
         attempt(f"leave {name} {team}", kc.set_group, name, groups[team], False)
     for p in ob_new:
         attempt(f"openboxes create {p.code}", ob.create, p)
+    if cb_new:
+        etype, loc = cb.defaults()
+        for p in cb_new:
+            attempt(f"carbon invite {p.code}", cb.invite, p, etype, loc)
     if ob is not None:
         # Roles and locations follow the User form's app access rows for OPENBOXES.
         accounts, locations = ob.users(), ob.locations()

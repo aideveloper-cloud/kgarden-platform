@@ -22,8 +22,13 @@ This job makes Keycloak follow ERPNext and makes sure the apps that need their o
   creates it inactive). Accounts are not switched off when someone leaves the team: Keycloak already
   refuses them. Roles and locations inside OpenBoxes are still set by hand.
 - Errors for one person do not stop the others; the exit code is 1 if anything failed.
-- Carbon accounts are not created yet (Carbon CE has no user API; invite them in Carbon), and Carbon
-  roles are set in Carbon (CE has no custom roles).
+- Carbon: people of a team that uses Carbon are invited through Carbon's own invite form (Carbon CE
+  has no API: API keys are Enterprise). The sync signs in as its Carbon admin (`CARBON_ADMIN_EMAIL`):
+  a magic link minted and verified with the stack's service-role key (`CARBON_SERVICE_ROLE_KEY`),
+  turned into a Carbon session by Carbon's `/callback`; who already exists is read (only) through the
+  REST API with the same key. **Roles do not carry over: Carbon CE has one employee type, Admin**;
+  more types and per-person permissions are the Enterprise PERMISSIONS feature. Keycloak's team gate
+  still decides who may open Carbon. Tested: K1003 invited, then signed in through Keycloak.
 
 ## In-app permissions (role + scope)
 
@@ -49,6 +54,8 @@ export ERPNEXT_URL=http://erp.localhost:8000 ERPNEXT_API_KEY=... ERPNEXT_API_SEC
 export KEYCLOAK_URL=http://localhost:8020 KEYCLOAK_REALM=kgarden KEYCLOAK_CLIENT_ID=kg-access-sync KEYCLOAK_CLIENT_SECRET=...
 export OPENBOXES_URL=http://localhost:8022 OPENBOXES_USERNAME=... OPENBOXES_PASSWORD=...   # optional
 export OPENBOXES_LOCATIONS='{"คลังวัตถุดิบ - KG": "Main Warehouse"}'
+export CARBON_URL=http://erp.carbon.localhost:8086 CARBON_API_URL=http://api.carbon.localhost:8086 \
+       CARBON_ADMIN_EMAIL=... CARBON_SERVICE_ROLE_KEY=...   # optional
 python3 sync/access_sync.py --dry-run
 python3 sync/access_sync.py --password-file ~/secure/new-passwords.tsv
 python3 -m unittest discover -s sync      # plan logic

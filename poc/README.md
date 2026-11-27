@@ -8,7 +8,7 @@ nothing is published to the internet. Started 2026-11-27.
 |---|---|---|
 | Keycloak 26.4 (`start-dev`), DB `kgarden_keycloak` in `kgf-postgres` | `~/server/apps/kgarden-poc` (compose project `kgarden-poc`, Colima `default`) | `ssh -N -L 8020:127.0.0.1:8020 server@192.168.1.10` → http://localhost:8020 |
 | OpenBoxes v0.9.9-hotfix1 + MariaDB 10.11 | same project; image `kgarden/openboxes` built for arm64 from the release WAR (upstream ships amd64 only) | `-L 8022:127.0.0.1:8022` → http://localhost:8022/openboxes |
-| Carbon CE (commit b6b5cb4) | its own Colima VM `carbon` (4 CPU, 6 GiB), Docker Swarm, `~/server/apps/carbon-poc/carbon/contrib/deploying/simple-docker-caddy` | `sudo ssh -N -L 443:127.0.0.1:443 -L 8033:127.0.0.1:8033 server@192.168.1.10` → https://erp.carbon.localhost (self-signed), email at http://localhost:8033 |
+| Carbon CE (commit b6b5cb4) | its own Colima VM `carbon` (4 CPU, 6 GiB), Docker Swarm, `~/server/apps/carbon-poc/carbon/contrib/deploying/simple-docker-caddy` | `ssh -N -L 8086:127.0.0.1:8086 -L 8033:127.0.0.1:8033 server@192.168.1.10` → http://erp.carbon.localhost:8086, email at http://localhost:8033 |
 
 Secrets: `~/server/apps/kgarden-poc/.env` and Carbon's `.env` + Swarm secrets (all mode 600 / in the VM).
 
@@ -63,3 +63,12 @@ Test people (password in `~/server/apps/kgarden-poc/.env` KC_TEST_USER_PASSWORD)
 t0002 ทีมผลิต (= Carbon's admin@example.com), t0003 ทีมคลัง (OpenBoxes account `t0003`, no password).
 Checked 2026-11-27: t0002 → Carbon signed in, t0001 → Carbon denied; t0003 → OpenBoxes signed in
 ("Logged in as Test Store"), t0001 → OpenBoxes denied.
+
+## Carbon: first company (2026-11-27)
+
+The test company "K Garden (test)" was set up through Carbon's onboarding with curl (theme, user,
+company, industry with dataChoice=none). In the browser the company step logged the admin out: the
+form's country and currency pickers call `/api/countries` and `/api/accounting/currencies`, whose
+`authorize` refuses a user with no company yet and destroys the session (a Carbon CE bug for the
+first admin; report upstream). Carbon CE then has one employee type, Admin, and one location,
+Headquarters. The stack now serves plain HTTP on 8086 (`*.localhost` is a secure context in browsers).

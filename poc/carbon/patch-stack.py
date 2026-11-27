@@ -2,9 +2,10 @@
 
 Run inside contrib/deploying/simple-docker-caddy of a Carbon checkout; rewrites docker-compose.prod.yml
 and Caddyfile in place (deploy files only, no app code):
-  * Caddy serves *.carbon.localhost with its internal CA on 443 only (port 80 is taken on ServerKG,
-    and there is no public DNS), and answers those names inside the overlay network too, so the apps'
-    server-side calls to SUPABASE_URL reach it. The apps trust Caddy's root via NODE_EXTRA_CA_CERTS.
+  * Caddy serves *.carbon.localhost over plain HTTP on ${PUBLIC_PORT} (8086). No public DNS, 443 is
+    taken on the dev Mac, and browsers treat http://*.localhost as a secure context, so a test
+    browser needs no certificate. It answers those names inside the overlay network too, so the
+    apps' server-side calls to SUPABASE_URL reach it. (Production goes through Cloudflare: HTTPS.)
   * Mailpit catches all email (sign-in is by magic link).
   * GoTrue's Keycloak provider for patch 0001's "sign in with employee code" button.
   * No Swarm service publishes a port: Swarm binds 0.0.0.0, which Colima forwards to every
@@ -92,14 +93,14 @@ sub("""  # ───────────────────────
   # ──────────────────────────── Data plane ───────────────────────────────────
 """)
 # Keycloak sign-in (K Garden patch 0001 adds the button): GoTrue's Keycloak provider. Keycloak runs in
-# the other Colima VM; Caddy serves it as https://${KEYCLOAK_HOST}, so the browser and GoTrue use the
+# the other Colima VM; Caddy serves it as http://${KEYCLOAK_HOST}:${PUBLIC_PORT}, so the browser and GoTrue use the
 # same address (Keycloak takes the issuer from X-Forwarded-*). GoTrue trusts Caddy's internal CA.
 sub("""      GOTRUE_EXTERNAL_AZURE_REDIRECT_URI: ${SUPABASE_AUTH_EXTERNAL_AZURE_REDIRECT_URI:-}
 """, """      GOTRUE_EXTERNAL_AZURE_REDIRECT_URI: ${SUPABASE_AUTH_EXTERNAL_AZURE_REDIRECT_URI:-}
       GOTRUE_EXTERNAL_KEYCLOAK_ENABLED: "true"
       GOTRUE_EXTERNAL_KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-carbon}
       GOTRUE_EXTERNAL_KEYCLOAK_SECRET: __KEYCLOAK_CLIENT_SECRET__
-      GOTRUE_EXTERNAL_KEYCLOAK_URL: https://${KEYCLOAK_HOST}/realms/${KEYCLOAK_REALM:-kgarden}
+      GOTRUE_EXTERNAL_KEYCLOAK_URL: http://${KEYCLOAK_HOST}:${PUBLIC_PORT}/realms/${KEYCLOAK_REALM:-kgarden}
       GOTRUE_EXTERNAL_KEYCLOAK_REDIRECT_URI: ${SUPABASE_URL}/auth/v1/callback
       SSL_CERT_FILE: /run/secrets/caddy_root_ca
 """)
@@ -136,34 +137,31 @@ sub("""        aliases: ["${ERP_HOST}", "${MES_HOST}", "${SUPABASE_HOST}"]
 sub("""      SUPABASE_HOST: ${SUPABASE_HOST}
 """, """      SUPABASE_HOST: ${SUPABASE_HOST}
       KEYCLOAK_HOST: ${KEYCLOAK_HOST}
+      PUBLIC_PORT: ${PUBLIC_PORT}
 """)
 stack.write_text(new)
 
-pathlib.Path("Caddyfile").write_text("""# Phase 0 test (ServerKG): internal CA, no ACME, no HSTS.
+pathlib.Path("Caddyfile").write_text("""# Phase 0 test (ServerKG): plain HTTP on *.localhost, no ACME, no HSTS.
 {
 \tservers {
 \t\ttrusted_proxies static private_ranges
 \t}
 }
 
-{$ERP_HOST} {
-\ttls internal
+http://{$ERP_HOST}:{$PUBLIC_PORT} {
 \treverse_proxy erp:3000
 }
 
-{$MES_HOST} {
-\ttls internal
+http://{$MES_HOST}:{$PUBLIC_PORT} {
 \treverse_proxy mes:3000
 }
 
-{$SUPABASE_HOST} {
-\ttls internal
+http://{$SUPABASE_HOST}:{$PUBLIC_PORT} {
 \treverse_proxy gateway:8000
 }
 
 # Keycloak (Phase 0 test, the other Colima VM on this Mac)
-{$KEYCLOAK_HOST} {
-\ttls internal
+http://{$KEYCLOAK_HOST}:{$PUBLIC_PORT} {
 \treverse_proxy host.lima.internal:8020
 }
 """)
