@@ -16,7 +16,7 @@ kc config credentials --server http://localhost:8080 --realm master --user "$KEY
 
 # client -> display name (clients without a redirect yet are placeholders for OpenBoxes / Carbon)
 CLIENTS="erpnext constructionerp openboxes carbon"
-# team group -> its apps. Draft mapping, to confirm with the business.
+# team group -> its apps (confirmed by the business 2026-11-27).
 TEAMS="ทีมบัญชี:erpnext ทีมก่อสร้าง:constructionerp ทีมคลัง:openboxes ทีมผลิต:carbon ผู้ดูแลระบบ:erpnext,constructionerp,openboxes,carbon"
 
 cid() { kc get clients -r $R -q clientId="$1" --fields id --format csv --noquotes | head -1; }

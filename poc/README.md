@@ -50,8 +50,7 @@ Through `ssh -L 8020:127.0.0.1:8020`, the issuer is `http://localhost:8020/realm
 
 `poc/keycloak/setup-teams.sh` (after setup-realm.sh):
 - every app is a client with a client role `access` (erpnext, constructionerp, openboxes, carbon);
-- every team is a group holding the `access` role of its apps. Draft mapping, to confirm with the
-  business: ทีมบัญชี → ERPNext, ทีมก่อสร้าง → ConstructionERP, ทีมคลัง → OpenBoxes,
+- every team is a group holding the `access` role of its apps. Mapping confirmed 2026-11-27: ทีมบัญชี → ERPNext, ทีมก่อสร้าง → ConstructionERP, ทีมคลัง → OpenBoxes,
   ทีมผลิต → Carbon, ผู้ดูแลระบบ → all;
 - every client has its own browser flow `gate-<client>`: sign in (SSO cookie or employee code +
   password), then "Condition - user role" (`<client>.access`, negated) + "Deny access". Because the
