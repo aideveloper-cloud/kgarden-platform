@@ -1,0 +1,82 @@
+# Phase 0 test stack on ServerKG: Keycloak and OpenBoxes (Carbon is set up separately, see README).
+# Test only: no real data, nothing published to the internet. Reach it from the LAN with
+#   ssh -N -L 8020:127.0.0.1:8020 -L 8022:127.0.0.1:8022 server@192.168.1.10
+# Secrets in poc/.env (mode 600), see .env.example.
+name: kgarden-poc
+
+x-log: &log
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  # Keycloak: database kgarden_keycloak in the shared kgf-postgres (network kgf).
+  keycloak:
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_TAG:-26.4}
+    restart: unless-stopped
+    logging: *log
+    networks: [poc, kgf]
+    mem_limit: 1g
+    command: ["start-dev"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://kgf-postgres:5432/kgarden_keycloak
+      KC_DB_USERNAME: kgarden_keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
+      KC_HTTP_PORT: "8080"
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"
+      JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=65
+      TZ: Asia/Bangkok
+    ports: ["127.0.0.1:${KEYCLOAK_PORT:-8020}:8080"]
+
+  openboxes-db:
+    image: mariadb:10.11
+    restart: unless-stopped
+    logging: *log
+    networks: [poc]
+    mem_limit: 768m
+    environment:
+      MARIADB_ROOT_PASSWORD: ${OPENBOXES_DB_ROOT_PASSWORD:?}
+      MARIADB_DATABASE: openboxes
+      MARIADB_USER: openboxes
+      MARIADB_PASSWORD: ${OPENBOXES_DB_PASSWORD:?}
+      TZ: Asia/Bangkok
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--innodb-buffer-pool-size=256M"]
+    volumes: [openboxes-db:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      retries: 30
+
+  # Upstream publishes amd64 images only, so poc/openboxes builds the same image for arm64 from the release WAR.
+  openboxes:
+    image: kgarden/openboxes:${OPENBOXES_VERSION:-v0.9.9-hotfix1}
+    build:
+      context: ./openboxes
+      args: { OPENBOXES_VERSION: "${OPENBOXES_VERSION:-v0.9.9-hotfix1}" }
+    restart: unless-stopped
+    logging: *log
+    networks: [poc]
+    mem_limit: 1536m
+    depends_on:
+      openboxes-db: { condition: service_healthy }
+    environment:
+      DATASOURCE_URL: jdbc:mysql://openboxes-db/openboxes?serverTimezone=UTC&useSSL=false
+      DATASOURCE_USERNAME: openboxes
+      DATASOURCE_PASSWORD: ${OPENBOXES_DB_PASSWORD:?}
+      GRAILS_SERVER_URL: ${OPENBOXES_URL:-http://localhost:8022/openboxes/}
+      JAVA_TOOL_OPTIONS: -Xms512m -Xmx1024m -XX:+UseParallelGC -Djava.awt.headless=true
+      TZ: Asia/Bangkok
+    ports: ["127.0.0.1:${OPENBOXES_PORT:-8022}:8080"]
+    volumes: [openboxes-uploads:/app/uploads]
+
+networks:
+  poc: {}
+  kgf:
+    external: true
+
+volumes:
+  openboxes-db: {}
+  openboxes-uploads: {}
