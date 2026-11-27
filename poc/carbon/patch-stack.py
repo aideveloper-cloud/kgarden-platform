@@ -5,7 +5,9 @@ and Caddyfile in place (deploy files only, no app code):
   * Caddy serves *.carbon.localhost with its internal CA on 443 only (port 80 is taken on ServerKG,
     and there is no public DNS), and answers those names inside the overlay network too, so the apps'
     server-side calls to SUPABASE_URL reach it. The apps trust Caddy's root via NODE_EXTRA_CA_CERTS.
-  * Mailpit catches all email (sign-in is by magic link), UI on 127.0.0.1:8033 of the VM.
+  * Mailpit catches all email (sign-in is by magic link).
+  * No Swarm service publishes a port: Swarm binds 0.0.0.0, which Colima forwards to every
+    interface of ServerKG. run-edge.sh publishes Caddy and Mailpit on 127.0.0.1 only instead.
 """
 import pathlib, sys
 
@@ -20,7 +22,7 @@ def sub(old, rep, count=1):
         sys.exit(f"expected {count} x {old[:60]!r}, found {n}")
     new = new.replace(old, rep)
 
-# caddy: 443/tcp only, and the public names as aliases on the overlay network
+# caddy: no published ports (run-edge.sh), and the public names as aliases on the overlay network
 sub("""    ports:
       - target: 80
         published: 80
@@ -32,11 +34,7 @@ sub("""    ports:
         published: 443
         protocol: udp
         mode: host
-""", """    ports:
-      - target: 443
-        published: 443
-        mode: host
-""")
+""", """""")
 sub("""  caddy:
     image: caddy:2-alpine
     networks: [internal]
@@ -65,14 +63,10 @@ sub("""      SMTP_FROM: ${SMTP_FROM:-}
 """, count=2)
 # mailpit
 sub("""  # ──────────────────────────── Data plane ───────────────────────────────────
-""", """  # Phase 0: catches every email (magic links, invites). UI: 127.0.0.1:8033 in the VM.
+""", """  # Phase 0: catches every email (magic links, invites). UI through run-edge.sh.
   mailpit:
     image: axllent/mailpit:v1.27
     networks: [internal]
-    ports:
-      - target: 8025
-        published: 8033
-        mode: host
     deploy:
       <<: *restart
       replicas: 1

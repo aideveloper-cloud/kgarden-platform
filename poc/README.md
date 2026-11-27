@@ -18,9 +18,12 @@ Notes
   back with `docker context use colima`. Commands for Carbon use `DOCKER_CONTEXT=colima-carbon`.
 - Carbon images are built on the dev Mac (needs ~8 GB) in a Colima VM `build`, then
   `docker save | ssh ... docker load`. `poc/carbon/patch-stack.py` adapts the upstream stack file and
-  Caddyfile (internal TLS on 443 only, Mailpit for magic-link email); no Carbon app code changes.
+  Caddyfile (internal TLS, Mailpit for magic-link email, no published Swarm ports); no Carbon app code
+  changes. `poc/carbon/run-edge.sh` then publishes Caddy (443) and Mailpit (8033) on 127.0.0.1 only:
+  Swarm publishes on 0.0.0.0, which Colima would forward to the whole LAN. Run it after every deploy.
 - Colima did not forward host port 8021, so OpenBoxes uses 8022.
 - OpenBoxes starts with its default `admin` / `password`: change it before anyone else uses it.
+- Idle memory on 2026-11-27: Keycloak ~465 MB, OpenBoxes + MariaDB ~1.4 GB, Carbon ~1.8 GB (17 services).
 
 Remove everything
 ```bash
