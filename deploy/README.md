@@ -7,18 +7,18 @@ images over SSH, Docker context `colima`, databases in the central `kgf-postgres
 
 | Service | What | Memory cap |
 |---|---|---|
-| `kgf-postgres` (shared) | databases `kgarden_erp` (ERPNext) and `kgarden_mes` (MES + bridges) | — |
+| `kgf-postgres` (shared) | database `kgarden_erp` (ERPNext) | — |
 | `redis-cache`, `redis-queue` | ERPNext cache and job queue | 256 MB each |
 | `frontend` → `backend` | ERPNext (nginx → gunicorn), `127.0.0.1:${ERP_PORT}` | 128 MB / 1.5 GB |
 | `websocket`, `queue-short`, `queue-long`, `scheduler` | ERPNext realtime, background jobs, scheduler | ~2.2 GB |
-| `mes`, `floor` | MES API and the floor tablet UI, `127.0.0.1:${MES_PORT}` | 256 MB / 64 MB |
-| `cerp-bridge` | ConstructionERP → ERPNext; reads `kgf_construction` in `kgf-postgres` (network `kgf`) | 128 MB |
-| `wms-bridge` | WMS → ERPNext (profile `wms`, `WMS_ENABLED=1`): needs the WMS MySQL on Tailscale | 128 MB |
 
-Nothing listens beyond 127.0.0.1 (8010/8011 are for checks on the server). The public names come
+The MES (`mes`, `floor`, database `kgarden_mes`) and the Go bridges (`wms-bridge`, `cerp-bridge`) were
+retired on 2026-11-27; a final `kgarden_mes` dump is in `~/server/backups/kgarden/kgarden_mes-final-*.dump`.
+New bridges come with the platform plan (OpenBoxes, Carbon, Keycloak).
+
+Nothing listens beyond 127.0.0.1 (8010 is for checks on the server). The public names come
 from K Garden's own Cloudflare Tunnel `kgarden`, run by the `tunnel` service once `CF_TUNNEL_TOKEN`
-is in `.env`. Its public hostnames, set in the dashboard: `erp.kgarden.co.th → http://frontend:8080`,
-`mes.kgarden.co.th → http://floor:8080`. (`construction.kgarden.co.th` goes through `iso-tunnel`,
+is in `.env`. Its public hostname, set in the dashboard: `erp.kgarden.co.th → http://frontend:8080`. (`construction.kgarden.co.th` goes through `iso-tunnel`,
 which is configured by a file, so dashboard hostnames do not apply to it.)
 
 ## Images
@@ -27,8 +27,6 @@ Built on the build Mac (arm64, same as the server) from **committed** code only:
 
 ```bash
 deploy/build-erpnext.sh     # frappe + erpnext + kgarden at their HEAD commits -> kgarden/erpnext:<date>-<shas>, :latest
-docker build --platform linux/arm64 -f deploy/platform/Dockerfile --target services -t kgarden/platform:latest .
-docker build --platform linux/arm64 -f deploy/platform/Dockerfile --target floor -t kgarden/floor:latest .
 deploy/kg.sh ship server@100.102.142.13     # docker save | ssh docker load, plus compose files
 ```
 
@@ -39,16 +37,14 @@ The image label `org.kgarden.commits` records which commits are inside (frappe a
 
 ```bash
 cd ~/server/apps/kgarden
-cp .env.example .env && chmod 600 .env     # fill the secrets: openssl rand -hex 24; MES_ORG_ID: uuidgen
-./kg.sh db-init           # kgarden_mes + its two roles in kgf-postgres
+cp .env.example .env && chmod 600 .env     # fill the secrets: openssl rand -hex 24
 ./kg.sh new-site          # ERPNext site (database kgarden_erp in kgf-postgres) with erpnext + kgarden
 ./kg.sh setup-company     # setup wizard: COMPANY_NAME / COMPANY_ABBR / CHART_OF_ACCOUNTS (confirm with accounting)
-./kg.sh provision         # service accounts, API keys, OAuth addresses -> .env; apps-credentials.env for CERP/WMS
+./kg.sh provision         # service accounts, API keys, OAuth addresses; apps-credentials.env for CERP/WMS
 ./kg.sh up
 ```
 
-ConstructionERP needs a read-only role for the bridge in `kgf-postgres` (`cerp_bridge`, `CERP_DB_URL`),
-and its own `.env` gets the CERP values from `apps-credentials.env` (then delete that file).
+ConstructionERP's own `.env` gets the CERP values from `apps-credentials.env` (then delete that file).
 
 ## Updates
 
@@ -57,14 +53,14 @@ and its own `.env` gets the CERP values from `apps-credentials.env` (then delete
 deploy/build-erpnext.sh && deploy/kg.sh ship server@100.102.142.13
 # server
 ./kg.sh backup && ./kg.sh migrate     # ERPNext changed
-./kg.sh up                            # platform changed (migrations run first, in platform-migrate)
+./kg.sh up                            # compose file changed
 ```
 
 ## Backups
 
-Both databases are in `kgf-postgres`, so ServerKG's nightly `pg_dumpall` (02:00) covers them.
+The database is in `kgf-postgres`, so ServerKG's nightly `pg_dumpall` (02:00) covers them.
 `./kg.sh backup` (launchd `com.kgf.kgarden-backup`, 02:30) adds the ERPNext files and site config
-plus a `kgarden_mes` dump in `~/server/backups/kgarden`, keeping 14 days. Hook it into ServerKG's nightly `backup.sh`; the
+in `~/server/backups/kgarden`, keeping 14 days. Hook it into ServerKG's nightly `backup.sh`; the
 server's off-box copy (`offbox.sh`) is not active yet, so nothing leaves the machine until it is.
 
 ## Rehearsal on the build Mac
@@ -72,7 +68,7 @@ server's off-box copy (`offbox.sh`) is not active yet, so nothing leaves the mac
 The same compose file runs locally in Colima with another env file:
 
 ```bash
-KG_ENV=/path/to/rehearsal.env deploy/kg.sh db-init    # DB_HOST='db': a local postgres:16 stands in for kgf-postgres
+KG_ENV=/path/to/rehearsal.env deploy/kg.sh new-site   # DB_HOST='db': a local postgres:16 stands in for kgf-postgres
 ```
 
 Never point the e2e scripts at production: they create real documents.
@@ -97,4 +93,3 @@ suites wait for the droplet link. The whole stack used about 880 MB of memory.
 | Port | Used by | Access |
 |---|---|---|
 | 8010 | K Garden ERPNext (`kgarden-frontend-1`, DB `kgarden_erp`) | 127.0.0.1 + Cloudflare Tunnel `kgarden` (`erp.kgarden.co.th`) |
-| 8011 | K Garden MES floor tablets (`kgarden-floor-1`, DB `kgarden_mes`) | 127.0.0.1 + Cloudflare Tunnel `kgarden` (`mes.kgarden.co.th`) |

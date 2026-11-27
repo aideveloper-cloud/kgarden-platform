@@ -4,10 +4,10 @@
 #
 #   ERPNext  : frontend (nginx) <- backend (gunicorn), websocket, workers, scheduler; Redis
 #   Database : ${DB_HOST} (kgf-postgres on ServerKG; service "db" with profile "localdb" for a rehearsal)
-#   Platform : mes, cerp-bridge, wms-bridge (profile "wms") and the floor tablet UI
 #
 # Nothing listens outside 127.0.0.1 (those ports are for checks on the server). The public names come
-# from K Garden's own Cloudflare Tunnel (service "tunnel"): ERP -> http://frontend:8080, MES -> http://floor:8080.
+# from K Garden's own Cloudflare Tunnel (service "tunnel"): ERP -> http://frontend:8080.
+# The MES and the Go bridges were retired on 2026-11-27 (new bridges come with the platform plan).
 # Secrets live in deploy/.env (mode 600) next to this file; see .env.example.
 name: kgarden
 
@@ -26,20 +26,6 @@ x-erpnext: &erpnext
     - logs:/home/frappe/frappe-bench/logs
   depends_on:
     configurator: { condition: service_completed_successfully }
-
-x-platform: &platform
-  image: kgarden/platform:${PLATFORM_TAG:-latest}
-  pull_policy: never
-  restart: unless-stopped
-  logging: *log
-  networks: [kgarden, kgf]
-  depends_on:
-    platform-migrate: { condition: service_completed_successfully }
-  environment: &platform-env
-    TZ: Asia/Bangkok
-    MES_ORG_ID: ${MES_ORG_ID:?}
-    MES_DB_URL: postgres://kgarden_mes_app:${KG_MES_APP_PASSWORD:?}@${DB_HOST:-kgf-postgres}:5432/kgarden_mes
-    ERPNEXT_URL: http://frontend:8080
 
 services:
   # Rehearsal only (DB_HOST=db, profile localdb): stands in for kgf-postgres, same major version.
@@ -142,81 +128,8 @@ services:
     mem_limit: 384m
     command: ["bench", "schedule"]
 
-  # Migrations of the MES and both bridges, as the owning role, before any of them starts.
-  platform-migrate:
-    <<: *platform
-    restart: "no"
-    depends_on:
-      db: { condition: service_healthy, required: false }
-    environment:
-      MES_DB_OWNER_URL: postgres://kgarden_mes_owner:${KG_MES_OWNER_PASSWORD:?}@${DB_HOST:-kgf-postgres}:5432/kgarden_mes
-    entrypoint: ["sh", "-c", "mes migrate && wms-bridge migrate && cerp-bridge migrate"]
-
-  mes:
-    <<: *platform
-    mem_limit: 256m
-    command: ["mes", "serve"]
-    environment:
-      <<: *platform-env
-      MES_HTTP_ADDR: 0.0.0.0:8100
-      ERPNEXT_PUBLIC_URL: ${ERP_PUBLIC_URL:?}
-      ERPNEXT_API_KEY: ${MES_ERPNEXT_API_KEY:-}
-      ERPNEXT_API_SECRET: ${MES_ERPNEXT_API_SECRET:-}
-      MES_ACCESS_API_KEY: ${MES_ACCESS_API_KEY:-}
-      MES_ACCESS_API_SECRET: ${MES_ACCESS_API_SECRET:-}
-      MES_OIDC_CLIENT_ID: ${MES_OIDC_CLIENT_ID:-}
-      MES_OIDC_CLIENT_SECRET: ${MES_OIDC_CLIENT_SECRET:-}
-      MES_OIDC_REDIRECT_URI: ${MES_PUBLIC_URL:?}/auth/callback
-
-  floor:
-    image: kgarden/floor:${PLATFORM_TAG:-latest}
-    pull_policy: never
-    restart: unless-stopped
-    logging: *log
-    networks: [kgarden]
-    mem_limit: 64m
-    ports: ["127.0.0.1:${MES_PORT:-8011}:8080"]
-    depends_on: [mes]
-
-  # Reads ConstructionERP (kgf_construction in kgf-postgres, on the shared "kgf" network).
-  # Profile "cerp" (CERP_ENABLED=1) once ConstructionERP runs th-main and the read-only role exists.
-  cerp-bridge:
-    <<: *platform
-    profiles: [cerp]
-    mem_limit: 128m
-    networks: [kgarden, kgf]
-    command: ["cerp-bridge", "serve"]
-    environment:
-      <<: *platform-env
-      CERP_BRIDGE_HTTP_ADDR: 0.0.0.0:8102
-      CERP_DB_URL: ${CERP_DB_URL:-}
-      CERP_ERPNEXT_API_KEY: ${CERP_ERPNEXT_API_KEY:-}
-      CERP_ERPNEXT_API_SECRET: ${CERP_ERPNEXT_API_SECRET:-}
-      CERP_BRIDGE_COMPANY: ${CERP_BRIDGE_COMPANY:-KGF Construction}
-      CERP_BRIDGE_VAT_ACCOUNT: ${CERP_BRIDGE_VAT_ACCOUNT:-}
-      CERP_BRIDGE_WHT_ACCOUNT: ${CERP_BRIDGE_WHT_ACCOUNT:-}
-      CERP_BRIDGE_SUPPLIER_GROUP: ${CERP_BRIDGE_SUPPLIER_GROUP:-}
-
-  # Reads the WMS MySQL on the DigitalOcean droplet over Tailscale; off until that link exists.
-  wms-bridge:
-    <<: *platform
-    profiles: [wms]
-    mem_limit: 128m
-    command: ["wms-bridge", "serve"]
-    environment:
-      <<: *platform-env
-      WMS_BRIDGE_HTTP_ADDR: 0.0.0.0:8101
-      WMS_DB_DSN: ${WMS_DB_DSN:-}
-      ERPNEXT_API_KEY: ${WMS_ERPNEXT_API_KEY:-}
-      ERPNEXT_API_SECRET: ${WMS_ERPNEXT_API_SECRET:-}
-      WMS_BRIDGE_COMPANY: ${WMS_BRIDGE_COMPANY:-K Garden}
-      WMS_BRIDGE_PARENT_WAREHOUSE: ${WMS_BRIDGE_PARENT_WAREHOUSE:-}
-      WMS_BRIDGE_TRANSIT_WAREHOUSE: ${WMS_BRIDGE_TRANSIT_WAREHOUSE:-}
-      WMS_BRIDGE_WIP_WAREHOUSE: ${WMS_BRIDGE_WIP_WAREHOUSE:-}
-      WMS_BRIDGE_FG_STAGING_WAREHOUSE: ${WMS_BRIDGE_FG_STAGING_WAREHOUSE:-}
-
   # K Garden's own Cloudflare Tunnel (remote-managed: hostnames are set in the dashboard).
-  # Routes: ERP host -> http://frontend:8080, MES host -> http://floor:8080. Runs when CF_TUNNEL_TOKEN is set.
+  # Route: ERP host -> http://frontend:8080. Runs when CF_TUNNEL_TOKEN is set.
   tunnel:
     image: cloudflare/cloudflared:2026.10.0
     profiles: [tunnel]
@@ -227,7 +140,7 @@ services:
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
-    depends_on: [frontend, floor]
+    depends_on: [frontend]
 
 networks:
   kgarden: {}
