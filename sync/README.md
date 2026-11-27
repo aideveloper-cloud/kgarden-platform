@@ -26,9 +26,12 @@ This job makes Keycloak follow ERPNext and makes sure the apps that need their o
   has no API: API keys are Enterprise). The sync signs in as its Carbon admin (`CARBON_ADMIN_EMAIL`):
   a magic link minted and verified with the stack's service-role key (`CARBON_SERVICE_ROLE_KEY`),
   turned into a Carbon session by Carbon's `/callback`; who already exists is read (only) through the
-  REST API with the same key. **Roles do not carry over: Carbon CE has one employee type, Admin**;
-  more types and per-person permissions are the Enterprise PERMISSIONS feature. Keycloak's team gate
-  still decides who may open Carbon. Tested: K1003 invited, then signed in through Keycloak.
+  REST API with the same key. The employee type follows the person's Carbon role on the User form
+  (`CARBON_ROLE_TYPES`, default operator → พนักงานผลิต, supervisor → หัวหน้างานผลิต, admin → Admin).
+  **Carbon CE has one employee type, Admin**; the others come with Enterprise (PERMISSIONS), which the
+  plan now buys. A person with no Carbon role, or whose type does not exist yet, is reported and not
+  invited, so nobody becomes Admin by accident. Tested: K1003 invited, then signed in through
+  Keycloak; dry runs for no role / operator / admin give skip / skip (no type) / invite as Admin.
 
 ## In-app permissions (role + scope)
 

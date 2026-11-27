@@ -35,6 +35,9 @@ TEAMS = ["ทีมบัญชี", "ทีมก่อสร้าง", "ท�
 # KG App code (ERPNext) -> Keycloak client. Each client's protocol mappers turn the person's
 # kg_<client>_* attributes into the kg_role / kg_scopes / kg_scope_refs claims (setup-teams.sh).
 APP_CLIENTS = {"ERPNEXT": "erpnext", "CERP": "constructionerp", "OPENBOXES": "openboxes", "CARBON": "carbon"}
+# KG role -> Carbon employee type (by name). Carbon CE has only "Admin": the other types need
+# Enterprise (PERMISSIONS); until then a person whose type is missing is not invited (no silent Admin).
+CARBON_ROLE_TYPES = {"operator": "พนักงานผลิต", "supervisor": "หัวหน้างานผลิต", "admin": "Admin", "superadmin": "Admin"}
 # KG role -> OpenBoxes role (ids seeded by OpenBoxes: 1 Admin, 2 Manager, 3 Browser, 4 Assistant)
 OPENBOXES_ROLES = {"operator": "4", "supervisor": "2", "admin": "1", "superadmin": "1"}
 # Teams whose people need an OpenBoxes / Carbon account (same as their Keycloak group roles).
@@ -322,9 +325,9 @@ class Carbon:
     verified at once) and turned into a Carbon session by Carbon's /callback. Reading who exists uses
     the same key on the REST API (read only).
 
-    Carbon CE has a single employee type ("Admin"); custom types and per-person permissions are an
-    Enterprise feature, so every invited person is an Admin in Carbon CE. Keycloak's team gate still
-    decides who may open Carbon at all."""
+    The employee type follows the person's Carbon role on the User form (CARBON_ROLE_TYPES). Carbon CE
+    has a single type ("Admin"); the others come with Enterprise (PERMISSIONS, planned). A person
+    whose type does not exist is not invited, so nobody becomes Admin by accident."""
 
     def __init__(self):
         self.api = env("CARBON_API_URL").rstrip("/")
@@ -345,13 +348,13 @@ class Carbon:
         return {(r.get("email") or "").lower() for r in rows}
 
     def defaults(self) -> tuple:
+        """(employee type name -> id, location id)."""
         _, types, _ = self.rest.call("GET", "/employeeType?select=id,name&order=name")
         _, locs, _ = self.rest.call("GET", "/location?select=id,name&order=name")
         if not types or not locs:
             sys.exit("Carbon has no employee type or location yet (finish onboarding first)")
-        etype = next((t["id"] for t in types if t["name"] == os.environ.get("CARBON_EMPLOYEE_TYPE", "Admin")), types[0]["id"])
         loc = next((l["id"] for l in locs if l["name"] == os.environ.get("CARBON_LOCATION", "")), locs[0]["id"])
-        return etype, loc
+        return {t["name"]: t["id"] for t in types}, loc
 
     def invite(self, p: Person, etype: str, loc: str) -> None:
         _, _, url = self.erp.call("POST", "/x/users/employees/new", form={
@@ -404,8 +407,21 @@ def run(dry_run: bool, password_file: str) -> int:
         cb = Carbon()
         known = cb.emails()
         cb_new = [p for p in cb_people if p.email not in known]
+        types, _ = cb.defaults()
+        role_types = {**CARBON_ROLE_TYPES, **json.loads(os.environ.get("CARBON_ROLE_TYPES", "{}"))}
+        planned = []
         for p in cb_new:
-            print(f"  carbon invite {p.code} ({p.email}) as {os.environ.get('CARBON_EMPLOYEE_TYPE', 'Admin')}")
+            role = (p.access.get("CARBON") or {}).get("role")
+            want = role_types.get(role or "")
+            if not role:
+                print(f"  skip     carbon {p.code}: no Carbon role on the User form")
+            elif want not in types:
+                print(f"  skip     carbon {p.code}: Carbon has no employee type {want!r} for role {role}"
+                      " (Carbon CE has only Admin; other types need Enterprise)")
+            else:
+                print(f"  carbon invite {p.code} ({p.email}) as {want}")
+                planned.append((p, types[want]))
+        cb_new = planned
     else:
         cb_new = []
     if dry_run:
@@ -449,8 +465,8 @@ def run(dry_run: bool, password_file: str) -> int:
     for p in ob_new:
         attempt(f"openboxes create {p.code}", ob.create, p)
     if cb_new:
-        etype, loc = cb.defaults()
-        for p in cb_new:
+        _, loc = cb.defaults()
+        for p, etype in cb_new:
             attempt(f"carbon invite {p.code}", cb.invite, p, etype, loc)
     if ob is not None:
         # Roles and locations follow the User form's app access rows for OPENBOXES.
