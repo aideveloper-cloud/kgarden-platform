@@ -19,6 +19,27 @@ CLIENTS="erpnext constructionerp openboxes carbon"
 # team group -> its apps (confirmed by the business 2026-11-27).
 TEAMS="ทีมบัญชี:erpnext ทีมก่อสร้าง:constructionerp ทีมคลัง:openboxes ทีมผลิต:carbon ผู้ดูแลระบบ:erpnext,constructionerp,openboxes,carbon"
 
+# The person's role and scope in this app, as the kg_* claims ConstructionERP already reads from ERPNext:
+# kg_app, kg_access, kg_role, kg_scopes, kg_scope_doctype, kg_scope_refs, kg_superadmin, kg_employee_code.
+# sync/access_sync.py writes the kg_<client>_* attributes from ERPNext's User form.
+app_code() { case $1 in erpnext) echo ERPNEXT;; constructionerp) echo CERP;; openboxes) echo OPENBOXES;; carbon) echo CARBON;; esac; }
+mapper() { # client-uuid name protocolMapper config-json
+	kc get "clients/$1/protocol-mappers/models" -r $R --fields name --format csv --noquotes | grep -qx "$2" && return
+	kc create "clients/$1/protocol-mappers/models" -r $R -s name="$2" -s protocol=openid-connect \
+		-s protocolMapper="$3" -s "config=$4" >/dev/null
+}
+claims() { # client uuid
+	local c=$1 id=$2 on='"id.token.claim":"true","access.token.claim":"true","userinfo.token.claim":"true"'
+	mapper "$id" kg_app oidc-hardcoded-claim-mapper "{\"claim.name\":\"kg_app\",\"claim.value\":\"$(app_code "$c")\",\"jsonType.label\":\"String\",$on}"
+	mapper "$id" kg_access oidc-hardcoded-claim-mapper "{\"claim.name\":\"kg_access\",\"claim.value\":\"true\",\"jsonType.label\":\"boolean\",$on}"
+	mapper "$id" kg_employee_code oidc-usermodel-property-mapper "{\"user.attribute\":\"username\",\"claim.name\":\"kg_employee_code\",\"jsonType.label\":\"String\",$on}"
+	mapper "$id" kg_superadmin oidc-usermodel-attribute-mapper "{\"user.attribute\":\"kg_superadmin\",\"claim.name\":\"kg_superadmin\",\"jsonType.label\":\"boolean\",$on}"
+	mapper "$id" kg_role oidc-usermodel-attribute-mapper "{\"user.attribute\":\"kg_${c}_role\",\"claim.name\":\"kg_role\",\"jsonType.label\":\"String\",$on}"
+	mapper "$id" kg_scopes oidc-usermodel-attribute-mapper "{\"user.attribute\":\"kg_${c}_scopes\",\"claim.name\":\"kg_scopes\",\"jsonType.label\":\"String\",\"multivalued\":\"true\",$on}"
+	mapper "$id" kg_scope_doctype oidc-usermodel-attribute-mapper "{\"user.attribute\":\"kg_${c}_scope_doctype\",\"claim.name\":\"kg_scope_doctype\",\"jsonType.label\":\"String\",$on}"
+	mapper "$id" kg_scope_refs oidc-usermodel-attribute-mapper "{\"user.attribute\":\"kg_${c}_scope_refs\",\"claim.name\":\"kg_scope_refs\",\"jsonType.label\":\"JSON\",$on}"
+}
+
 cid() { kc get clients -r $R -q clientId="$1" --fields id --format csv --noquotes | head -1; }
 fid() { kc get authentication/flows -r $R --fields id,alias --format csv --noquotes | awk -F, -v a="$1" '$2==a {print $1}'; }
 exec_id() { # flow alias, provider or subflow display name -> execution id
@@ -64,7 +85,8 @@ for c in $CLIENTS; do
 			-s 'config={"denyErrorMessage":"รหัสพนักงานนี้ไม่มีสิทธิ์เข้าระบบนี้"}' >/dev/null
 	fi
 	kc update "clients/$id" -r $R -s "authenticationFlowBindingOverrides={\"browser\":\"$(fid "$f")\"}" >/dev/null
-	echo "client $c: role access, flow $f"
+	claims "$c" "$id"
+	echo "client $c: role access, flow $f, kg_* claims"
 done
 
 for pair in $TEAMS; do

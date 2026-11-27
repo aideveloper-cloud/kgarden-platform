@@ -32,6 +32,11 @@ import urllib.request
 from dataclasses import dataclass, field
 
 TEAMS = ["ทีมบัญชี", "ทีมก่อสร้าง", "ทีมคลัง", "ทีมผลิต", "ผู้ดูแลระบบ"]
+# KG App code (ERPNext) -> Keycloak client. Each client's protocol mappers turn the person's
+# kg_<client>_* attributes into the kg_role / kg_scopes / kg_scope_refs claims (setup-teams.sh).
+APP_CLIENTS = {"ERPNEXT": "erpnext", "CERP": "constructionerp", "OPENBOXES": "openboxes", "CARBON": "carbon"}
+# KG role -> OpenBoxes role (ids seeded by OpenBoxes: 1 Admin, 2 Manager, 3 Browser, 4 Assistant)
+OPENBOXES_ROLES = {"operator": "4", "supervisor": "2", "admin": "1", "superadmin": "1"}
 # Teams whose people need an OpenBoxes account (same as their Keycloak group roles).
 OPENBOXES_TEAMS = {"ทีมคลัง", "ผู้ดูแลระบบ"}
 SOURCE = "erpnext"
@@ -47,6 +52,8 @@ class Person:
     last_name: str
     enabled: bool
     team: str          # one of TEAMS
+    access: dict = field(default_factory=dict)   # KG App code -> {role, scopes, scope_doctype, scope_refs}
+    superadmin: bool = False
 
 
 @dataclass
@@ -80,8 +87,34 @@ def people_from_erpnext(rows: list) -> tuple:
             skipped.append((r.get("name"), f"unknown team {team!r}"))
             continue
         people.append(Person(code, (r.get("name") or "").lower(), r.get("first_name") or "",
-                             r.get("last_name") or "", bool(r.get("enabled")), team))
+                             r.get("last_name") or "", bool(r.get("enabled")), team,
+                             r.get("access") or {}, bool(r.get("kg_superadmin"))))
     return people, skipped
+
+
+def kc_attributes(p: Person) -> dict:
+    """The kg_* attributes Keycloak should hold for a person (besides kg_source)."""
+    attrs = {"kg_superadmin": ["true" if p.superadmin else "false"]}
+    for app, a in sorted(p.access.items()):
+        client = APP_CLIENTS.get(app)
+        if not client:
+            continue
+        attrs[f"kg_{client}_role"] = [a["role"]] if a.get("role") else []
+        attrs[f"kg_{client}_scopes"] = sorted(a.get("scopes") or [])
+        attrs[f"kg_{client}_scope_doctype"] = [a["scope_doctype"]] if a.get("scope_doctype") else []
+        refs = a.get("scope_refs") or {}
+        attrs[f"kg_{client}_scope_refs"] = [json.dumps(refs, sort_keys=True, ensure_ascii=False)] if refs else []
+    return {k: v for k, v in attrs.items() if v}
+
+
+def attribute_diff(current: dict, wanted: dict) -> dict:
+    """New full attribute map if the kg_* attributes differ (other attributes are kept), else {}."""
+    cur = {k: sorted(v) for k, v in (current or {}).items() if k.startswith("kg_") and k != "kg_source"}
+    want = {k: sorted(v) for k, v in wanted.items()}
+    if cur == want:
+        return {}
+    keep = {k: v for k, v in (current or {}).items() if not (k.startswith("kg_") and k != "kg_source")}
+    return {**keep, **wanted}
 
 
 def plan_keycloak(people: list, kc_users: list, members: dict) -> Plan:
@@ -104,6 +137,9 @@ def plan_keycloak(people: list, kc_users: list, members: dict) -> Plan:
         else:
             want = {"email": p.email, "firstName": p.first_name, "lastName": p.last_name, "enabled": p.enabled}
             diff = {k: v for k, v in want.items() if (u.get(k) or ("" if k != "enabled" else False)) != v}
+            attrs = attribute_diff(u.get("attributes") or {}, kc_attributes(p))
+            if attrs:
+                diff["attributes"] = attrs
             if diff:
                 plan.update.append((u["id"], p, diff))
         for team in TEAMS:
@@ -197,7 +233,7 @@ class Keycloak:
         self.h.call("POST", "/users", {
             "username": p.code, "email": p.email or None, "emailVerified": bool(p.email),
             "firstName": p.first_name, "lastName": p.last_name, "enabled": p.enabled,
-            "attributes": {"kg_source": [SOURCE]}, "requiredActions": ["UPDATE_PASSWORD"],
+            "attributes": {"kg_source": [SOURCE], **kc_attributes(p)}, "requiredActions": ["UPDATE_PASSWORD"],
             "credentials": [{"type": "password", "value": temp_password, "temporary": True}]})
 
     def update(self, kc_id: str, diff: dict) -> None:
@@ -247,6 +283,24 @@ class OpenBoxes:
             raise RuntimeError(f"OpenBoxes did not create {p.code} (ended at {url})")
         # UserController.save always stores a new user as inactive ("under review"); turn it on.
         self.set_active(m.group(1), p.enabled)
+
+    def locations(self) -> dict:
+        _, data, _ = self.h.call("GET", "/api/locations?max=10000")
+        rows = data.get("data", []) if isinstance(data, dict) else []
+        return {r.get("name"): r.get("id") for r in rows if isinstance(r, dict)}
+
+    def set_access(self, user_id: str, role_id: str | None, location_ids: list) -> None:
+        """No location scope = the role everywhere (global role); else the role at those locations."""
+        form = {"id": user_id}
+        if role_id and not location_ids:
+            form["roles"] = [role_id]
+        for loc in location_ids:
+            form[f"locationRolePairs.{loc}"] = role_id
+        if len(form) == 1:
+            return   # OpenBoxes ignores an empty locationRolePairs, so a removal is not possible here
+        _, _, url = self.h.call("POST", "/user/update", form=form)
+        if "/user/edit/" not in url:
+            raise RuntimeError(f"OpenBoxes did not update roles of {user_id} (ended at {url})")
 
     def set_active(self, user_id: str, active: bool) -> None:
         form = {"id": user_id, "_active": ""}
@@ -334,6 +388,23 @@ def run(dry_run: bool, password_file: str) -> int:
         attempt(f"leave {name} {team}", kc.set_group, name, groups[team], False)
     for p in ob_new:
         attempt(f"openboxes create {p.code}", ob.create, p)
+    if ob is not None:
+        # Roles and locations follow the User form's app access rows for OPENBOXES.
+        accounts, locations = ob.users(), ob.locations()
+        loc_map = json.loads(os.environ.get("OPENBOXES_LOCATIONS", "{}"))   # ERPNext warehouse -> OpenBoxes location name
+        for p in ob_people:
+            a = p.access.get("OPENBOXES") or {}
+            role = OPENBOXES_ROLES.get(a.get("role") or "")
+            acct = accounts.get(p.code)
+            if not acct or not role:
+                continue
+            loc_ids, unknown = [], []
+            for wh in a.get("scopes") or []:
+                name = loc_map.get(wh, re.sub(r" - [A-Z]+$", "", wh))
+                (loc_ids.append(locations[name]) if name in locations else unknown.append(wh))
+            for wh in unknown:
+                errors.append(f"openboxes {p.code}: no OpenBoxes location for warehouse {wh}")
+            attempt(f"openboxes access {p.code}", ob.set_access, acct["id"], role, loc_ids)
     if issued:
         print(f"temporary passwords for {issued} new people appended to {password_file}")
     for e in errors:

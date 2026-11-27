@@ -1,8 +1,8 @@
 import unittest
 
-from access_sync import Person, people_from_erpnext, plan_keycloak
+from access_sync import Person, attribute_diff, kc_attributes, people_from_erpnext, plan_keycloak
 
-MANAGED = {"kg_source": ["erpnext"]}
+MANAGED = {"kg_source": ["erpnext"], "kg_superadmin": ["false"]}
 
 
 class PeopleFromErpnext(unittest.TestCase):
@@ -62,6 +62,27 @@ class PlanKeycloak(unittest.TestCase):
         self.assertEqual(plan.create, [])
         self.assertEqual(plan.join, [])
         self.assertEqual(plan.skipped[0][0], "k1")
+
+
+class Attributes(unittest.TestCase):
+    def test_role_scopes_and_refs_per_client(self):
+        p = Person("k1", "k1@x.com", "F", "L", True, "ทีมก่อสร้าง", {
+            "CERP": {"role": "purchaser", "scopes": ["PROJ-2", "PROJ-1"], "scope_doctype": "Project",
+                     "scope_refs": {"PROJ-1": "uuid-1"}}})
+        self.assertEqual(kc_attributes(p), {
+            "kg_superadmin": ["false"], "kg_constructionerp_role": ["purchaser"],
+            "kg_constructionerp_scopes": ["PROJ-1", "PROJ-2"], "kg_constructionerp_scope_doctype": ["Project"],
+            "kg_constructionerp_scope_refs": ['{"PROJ-1": "uuid-1"}']})
+
+    def test_no_role_yet_sends_no_role(self):
+        p = Person("k1", "", "", "", True, "ทีมผลิต", {"CARBON": {"role": None, "scopes": []}})
+        self.assertEqual(kc_attributes(p), {"kg_superadmin": ["false"]})
+
+    def test_diff_keeps_other_attributes_and_drops_stale_kg_ones(self):
+        cur = {"kg_source": ["erpnext"], "locale": ["th"], "kg_openboxes_role": ["operator"], "kg_superadmin": ["false"]}
+        self.assertEqual(attribute_diff(cur, {"kg_superadmin": ["false"]}),
+                         {"kg_source": ["erpnext"], "locale": ["th"], "kg_superadmin": ["false"]})
+        self.assertEqual(attribute_diff(cur, {"kg_openboxes_role": ["operator"], "kg_superadmin": ["false"]}), {})
 
 
 if __name__ == "__main__":
