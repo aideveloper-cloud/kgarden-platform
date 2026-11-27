@@ -1,0 +1,136 @@
+diff --git a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+index ad4dc26..215ce1c 100644
+--- a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
++++ b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+@@ -48,6 +48,16 @@ class AuthController {
+      * Allows user to log into the system.
+      */
+     def login() {
++        // K Garden: sign in through the company Keycloak (OIDC) when OIDC_CLIENT_ID is set. The callback
++        // comes back to this action (?code=...), which needs no session. ?local=1 keeps the password form.
++        if (kgOidcEnabled() && !session.user && !params.local) {
++            if (params.code) {
++                kgOidcCallback()
++            } else {
++                kgOidcRedirect()
++            }
++            return
++        }
+         if (session.user) {
+             flash.message = "You have already logged in."
+             redirect(controller: "dashboard", action: "index")
+@@ -130,6 +140,114 @@ class AuthController {
+     }
+ 
+ 
++    // ---- K Garden: Keycloak (OIDC) sign-in -------------------------------------------------------
++    // OIDC_ISSUER           realm address the browser uses, e.g. http://localhost:8020/realms/kgarden
++    // OIDC_INTERNAL_ISSUER  the same realm as this server reaches it (default OIDC_ISSUER)
++    // OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI (.../openboxes/auth/login)
++    // The person is matched by username = preferred_username (employee code), else by email.
++
++    private static String kgEnv(String name) {
++        String v = System.getenv(name)
++        return v?.trim() ? v.trim() : null
++    }
++
++    private boolean kgOidcEnabled() {
++        return kgEnv("OIDC_CLIENT_ID") && kgEnv("OIDC_ISSUER")
++    }
++
++    private void kgOidcRedirect() {
++        String state = UUID.randomUUID().toString()
++        session.kgOidcState = state
++        String q = [client_id: kgEnv("OIDC_CLIENT_ID"), response_type: "code", scope: "openid",
++                    redirect_uri: kgEnv("OIDC_REDIRECT_URI"), state: state]
++                .collect { k, v -> k + "=" + URLEncoder.encode(v, "UTF-8") }.join("&")
++        redirect(url: kgEnv("OIDC_ISSUER") + "/protocol/openid-connect/auth?" + q)
++    }
++
++    private Map kgHttpJson(String url, String method, String body, Map headers) {
++        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection()
++        c.requestMethod = method
++        c.connectTimeout = 10000
++        c.readTimeout = 10000
++        headers.each { k, v -> c.setRequestProperty(k as String, v as String) }
++        if (body != null) {
++            c.doOutput = true
++            c.outputStream.withWriter("UTF-8") { it << body }
++        }
++        int code = c.responseCode
++        String text = (code < 400 ? c.inputStream : c.errorStream)?.getText("UTF-8") ?: "{}"
++        return [status: code, json: new groovy.json.JsonSlurper().parseText(text)]
++    }
++
++    private static Map kgJwtClaims(String jwt) {
++        String[] parts = (jwt ?: "").split("\\.")
++        if (parts.length < 2) {
++            return [:]
++        }
++        byte[] payload = Base64.getUrlDecoder().decode(parts[1])
++        return (Map) new groovy.json.JsonSlurper().parseText(new String(payload, "UTF-8"))
++    }
++
++    private void kgOidcFail(String message) {
++        log.warn "Keycloak sign-in failed: " + message
++        flash.message = message
++        redirect(controller: "auth", action: "login", params: [local: 1])
++    }
++
++    private void kgOidcCallback() {
++        String expected = session.kgOidcState
++        session.kgOidcState = null
++        if (!expected || expected != params.state) {
++            kgOidcFail("Sign-in expired, please try again")
++            return
++        }
++        String base = kgEnv("OIDC_INTERNAL_ISSUER") ?: kgEnv("OIDC_ISSUER")
++        String form = [grant_type: "authorization_code", code: params.code as String,
++                       redirect_uri: kgEnv("OIDC_REDIRECT_URI"), client_id: kgEnv("OIDC_CLIENT_ID"),
++                       client_secret: kgEnv("OIDC_CLIENT_SECRET") ?: ""]
++                .collect { k, v -> k + "=" + URLEncoder.encode(v, "UTF-8") }.join("&")
++        Map token = kgHttpJson(base + "/protocol/openid-connect/token", "POST", form,
++                ["Content-Type": "application/x-www-form-urlencoded"])
++        if (token.status != 200 || !token.json?.access_token) {
++            kgOidcFail("Keycloak did not accept the sign-in (" + token.status + ")")
++            return
++        }
++        // The ID token came straight from Keycloak's token endpoint (server to server), so its claims are
++        // read without checking the signature; issuer and audience are still checked.
++        Map claims = kgJwtClaims(token.json.id_token as String)
++        if (claims.iss != kgEnv("OIDC_ISSUER") || !(kgEnv("OIDC_CLIENT_ID") in [claims.aud].flatten())) {
++            kgOidcFail("Keycloak sign-in could not be verified")
++            return
++        }
++        String username = claims.preferred_username
++        String email = claims.email
++        User userInstance = username ? User.findByUsername(username) : null
++        if (!userInstance && email) {
++            userInstance = User.findByEmail(email)
++        }
++        if (!userInstance) {
++            kgOidcFail("No OpenBoxes account for " + (username ?: email ?: "this person"))
++            return
++        }
++        if (!userInstance.active) {
++            kgOidcFail("${warehouse.message(code: 'auth.accountRequestUnderReview.message')}")
++            return
++        }
++        session.timezone = TimeZone.getTimeZone(userInstance.timezone ?: "Asia/Bangkok")
++        session.user = userInstance
++        session.userName = userInstance.username
++        if (userInstance.warehouse && userInstance.rememberLastLocation) {
++            session.warehouse = userInstance.warehouse
++        }
++        if (session.targetUri) {
++            String target = session.targetUri
++            session.targetUri = null
++            redirect(uri: target)
++            return
++        }
++        redirect(controller: "dashboard", action: "index")
++    }
++
+     /**
+      * Allows user to log out of the system
+      */

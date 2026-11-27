@@ -49,17 +49,24 @@ client() { # clientId name redirect-uri... ; prints its secret
 }
 setenv KC_ERPNEXT_CLIENT_SECRET "$(client erpnext 'ERPNext (local dev)' 'http://erp.localhost:8000/api/method/frappe.integrations.oauth2_logins.custom/keycloak')"
 setenv KC_CERP_CLIENT_SECRET "$(client constructionerp 'ConstructionERP (local dev)' 'http://127.0.0.1:5173/auth/oidc/callback' 'http://localhost:5173/auth/oidc/callback')"
-echo "clients erpnext, constructionerp ready"
+setenv KC_CARBON_CLIENT_SECRET "$(client carbon 'Carbon CE (test)' 'https://api.carbon.localhost/auth/v1/callback')"
+setenv KC_OPENBOXES_CLIENT_SECRET "$(client openboxes 'OpenBoxes (test)' 'http://localhost:8022/openboxes/auth/login')"
+echo "clients erpnext, constructionerp, carbon, openboxes ready"
 
-# Test person: username = employee code, email = their ERPNext user.
-if [[ -z $(kc get users -r kgarden -q username=t0001 --fields id --format csv --noquotes) ]]; then
-	kc create users -r kgarden -s username=t0001 -s enabled=true -s emailVerified=true \
-		-s email=test.warehouse@example.com -s firstName=Test -s lastName=Warehouse >/dev/null
-fi
+# Test people: username = employee code, email = their user in the app.
+person() { # code email first last
+	if [[ -z $(kc get users -r kgarden -q username="$1" --fields id --format csv --noquotes) ]]; then
+		kc create users -r kgarden -s username="$1" -s enabled=true -s emailVerified=true \
+			-s email="$2" -s firstName="$3" -s lastName="$4" >/dev/null
+	fi
+}
+person t0001 test.warehouse@example.com Test Warehouse
+person t0002 admin@example.com Test Production   # Carbon's first user (seeded admin)
+person t0003 test.store@example.com Test Store
 if [[ -z ${KC_TEST_USER_PASSWORD:-} ]]; then
 	KC_TEST_USER_PASSWORD=$(openssl rand -hex 8)
 	setenv KC_TEST_USER_PASSWORD "$KC_TEST_USER_PASSWORD"
 fi
-kc set-password -r kgarden --username t0001 --new-password "$KC_TEST_USER_PASSWORD" >/dev/null
+for u in t0001 t0002 t0003; do kc set-password -r kgarden --username $u --new-password "$KC_TEST_USER_PASSWORD" >/dev/null; done
 chmod 600 .env
-echo "test user t0001 (test.warehouse@example.com) ready; password in .env KC_TEST_USER_PASSWORD"
+echo "test people t0001, t0002, t0003 ready; password in .env KC_TEST_USER_PASSWORD"

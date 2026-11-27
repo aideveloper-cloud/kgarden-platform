@@ -77,3 +77,15 @@ for pair in $TEAMS; do
 	done
 	echo "team $team -> $apps"
 done
+
+# Test people's teams
+join() { # username team
+	local uid gid
+	uid=$(kc get users -r $R -q username="$1" --fields id --format csv --noquotes)
+	gid=$(kc get groups -r $R --fields id,name --format csv --noquotes | awk -F, -v n="$2" '$2==n {print $1}')
+	[[ -n $uid && -n $gid ]] && kc update "users/$uid/groups/$gid" -r $R -s realm=$R -s userId="$uid" -s groupId="$gid" -n
+	echo "$1 in $2"
+}
+join t0001 ทีมก่อสร้าง
+join t0002 ทีมผลิต
+join t0003 ทีมคลัง

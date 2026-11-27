@@ -26,6 +26,8 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
       KC_HTTP_PORT: "8080"
       KC_HEALTH_ENABLED: "true"
+      # Carbon reaches Keycloak through its Caddy (https://kc.carbon.localhost): issuer from X-Forwarded-*
+      KC_PROXY_HEADERS: xforwarded
       KC_METRICS_ENABLED: "true"
       JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=65
       TZ: Asia/Bangkok
@@ -50,12 +52,12 @@ services:
       interval: 10s
       retries: 30
 
-  # Upstream publishes amd64 images only, so poc/openboxes builds the same image for arm64 from the release WAR.
+  # Upstream publishes amd64 images only, so poc/openboxes builds the same image for arm64 from the release WAR,
+  # with the K Garden patch: sign-in through Keycloak (poc/openboxes/patches).
   openboxes:
-    image: kgarden/openboxes:${OPENBOXES_VERSION:-v0.9.9-hotfix1}
+    image: kgarden/openboxes:${OPENBOXES_VERSION:-v0.9.9-hotfix1}-kg1
     build:
-      context: ./openboxes
-      args: { OPENBOXES_VERSION: "${OPENBOXES_VERSION:-v0.9.9-hotfix1}" }
+      context: ./openboxes   # openboxes-kgarden.war from build-war.sh must be there
     restart: unless-stopped
     logging: *log
     networks: [poc]
@@ -68,6 +70,12 @@ services:
       DATASOURCE_PASSWORD: ${OPENBOXES_DB_PASSWORD:?}
       GRAILS_SERVER_URL: ${OPENBOXES_URL:-http://localhost:8022/openboxes/}
       JAVA_TOOL_OPTIONS: -Xms512m -Xmx1024m -XX:+UseParallelGC -Djava.awt.headless=true
+      # K Garden patch: /openboxes/auth/login goes to Keycloak (?local=1 keeps the password form)
+      OIDC_ISSUER: ${KEYCLOAK_BROWSER_URL:-http://localhost:8020}/realms/kgarden
+      OIDC_INTERNAL_ISSUER: http://keycloak:8080/realms/kgarden
+      OIDC_CLIENT_ID: openboxes
+      OIDC_CLIENT_SECRET: ${KC_OPENBOXES_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OPENBOXES_URL:-http://localhost:8022/openboxes/}auth/login
       TZ: Asia/Bangkok
     ports: ["127.0.0.1:${OPENBOXES_PORT:-8022}:8080"]
     volumes: [openboxes-uploads:/app/uploads]

@@ -1,0 +1,195 @@
+diff --git a/apps/erp/app/routes/_public+/login.tsx b/apps/erp/app/routes/_public+/login.tsx
+index 3a623dc..4ee9319 100644
+--- a/apps/erp/app/routes/_public+/login.tsx
++++ b/apps/erp/app/routes/_public+/login.tsx
+@@ -96,6 +96,7 @@ export const meta: MetaFunction = () => {
+ export async function loader({ request }: LoaderFunctionArgs) {
+   const authSession = await getAuthSession(request);
+   const hasOutlookAuth = isAuthProviderEnabled("azure");
++  const hasKeycloakAuth = isAuthProviderEnabled("keycloak");
+   const hasGoogleAuth = isAuthProviderEnabled("google");
+   const hasPasskeyAuth = isAuthProviderEnabled("passkey");
+   const hasSsoAuth = isSsoEnabled();
+@@ -109,6 +110,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
+     const cookieHeaders = await clearAuthCookies(request);
+     return data(
+       {
++        hasKeycloakAuth,
+         hasOutlookAuth,
+         hasGoogleAuth,
+         hasPasskeyAuth,
+@@ -121,6 +123,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
+   }
+ 
+   return {
++    hasKeycloakAuth,
+     hasOutlookAuth,
+     hasGoogleAuth,
+     hasPasskeyAuth,
+@@ -322,6 +325,7 @@ export default function LoginRoute() {
+ 
+   const { t } = useLingui();
+   const {
++    hasKeycloakAuth,
+     hasOutlookAuth,
+     hasGoogleAuth,
+     hasPasskeyAuth,
+@@ -498,6 +502,23 @@ export default function LoginRoute() {
+     }
+   };
+ 
++  // K Garden: sign in through the company Keycloak (employee code + password).
++  const onSignInWithKeycloak = async () => {
++    const { error } = await carbonClient.auth.signInWithOAuth({
++      provider: "keycloak",
++      options: {
++        scopes: "openid",
++        redirectTo: `${window.location.origin}/callback${
++          redirectTo ? `?redirectTo=${encodeURIComponent(redirectTo)}` : ""
++        }`
++      }
++    });
++
++    if (error) {
++      toast.error(error.message);
++    }
++  };
++
+   const onSignInWithAzure = async () => {
+     const { error } = await carbonClient.auth.signInWithOAuth({
+       provider: "azure",
+@@ -674,6 +695,18 @@ export default function LoginRoute() {
+                 </Alert>
+               )}
+ 
++              {hasKeycloakAuth && (
++                <Button
++                  type="button"
++                  size="lg"
++                  className="w-full"
++                  onClick={onSignInWithKeycloak}
++                  isDisabled={fetcher.state !== "idle"}
++                  variant="primary"
++                >
++                  เข้าสู่ระบบด้วยรหัสพนักงาน
++                </Button>
++              )}
+               {hasGoogleAuth && (
+                 <Button
+                   type="button"
+@@ -716,7 +749,7 @@ export default function LoginRoute() {
+                 </Button>
+               )}
+ 
+-              {(hasGoogleAuth || hasOutlookAuth || hasPasskeyAuth) && (
++              {(hasKeycloakAuth || hasGoogleAuth || hasOutlookAuth || hasPasskeyAuth) && (
+                 <div className="py-3 w-full">
+                   <Separator />
+                 </div>
+diff --git a/apps/mes/app/routes/_public+/login.tsx b/apps/mes/app/routes/_public+/login.tsx
+index f391b96..6d191db 100644
+--- a/apps/mes/app/routes/_public+/login.tsx
++++ b/apps/mes/app/routes/_public+/login.tsx
+@@ -88,6 +88,7 @@ export const meta: MetaFunction = () => {
+ 
+ export async function loader({ request }: LoaderFunctionArgs) {
+   const hasOutlookAuth = isAuthProviderEnabled("azure");
++  const hasKeycloakAuth = isAuthProviderEnabled("keycloak");
+   const hasGoogleAuth = isAuthProviderEnabled("google");
+   const hasPasskeyAuth = isAuthProviderEnabled("passkey");
+   const hasSsoAuth = isSsoEnabled();
+@@ -100,6 +101,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
+     const cookieHeaders = await clearAuthCookies(request);
+     return data(
+       {
++        hasKeycloakAuth,
+         hasOutlookAuth,
+         hasGoogleAuth,
+         hasPasskeyAuth,
+@@ -111,6 +113,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
+   }
+ 
+   return {
++    hasKeycloakAuth,
+     hasOutlookAuth,
+     hasGoogleAuth,
+     hasPasskeyAuth,
+@@ -274,6 +277,7 @@ export default function LoginRoute() {
+ 
+   const { t } = useLingui();
+   const {
++    hasKeycloakAuth,
+     hasOutlookAuth,
+     hasGoogleAuth,
+     hasPasskeyAuth,
+@@ -410,6 +414,23 @@ export default function LoginRoute() {
+     }
+   };
+ 
++  // K Garden: sign in through the company Keycloak (employee code + password).
++  const onSignInWithKeycloak = async () => {
++    const { error } = await carbonClient.auth.signInWithOAuth({
++      provider: "keycloak",
++      options: {
++        scopes: "openid",
++        redirectTo: `${window.location.origin}/callback${
++          redirectTo ? `?redirectTo=${encodeURIComponent(redirectTo)}` : ""
++        }`
++      }
++    });
++
++    if (error) {
++      toast.error(error.message);
++    }
++  };
++
+   const onSignInWithAzure = async () => {
+     const { error } = await carbonClient.auth.signInWithOAuth({
+       provider: "azure",
+@@ -559,6 +580,18 @@ export default function LoginRoute() {
+                 </Alert>
+               )}
+ 
++              {hasKeycloakAuth && (
++                <Button
++                  type="button"
++                  size="lg"
++                  className="w-full"
++                  onClick={onSignInWithKeycloak}
++                  isDisabled={fetcher.state !== "idle"}
++                  variant="primary"
++                >
++                  เข้าสู่ระบบด้วยรหัสพนักงาน
++                </Button>
++              )}
+               {hasGoogleAuth && (
+                 <Button
+                   type="button"
+@@ -601,7 +634,7 @@ export default function LoginRoute() {
+                 </Button>
+               )}
+ 
+-              {(hasGoogleAuth || hasOutlookAuth || hasPasskeyAuth) && (
++              {(hasKeycloakAuth || hasGoogleAuth || hasOutlookAuth || hasPasskeyAuth) && (
+                 <div className="py-3 w-full">
+                   <Separator />
+                 </div>
+diff --git a/packages/env/src/index.ts b/packages/env/src/index.ts
+index cf152d3..c33f771 100644
+--- a/packages/env/src/index.ts
++++ b/packages/env/src/index.ts
+@@ -50,7 +50,13 @@ export function getEnv(name: EnvName) {
+  * Server env
+  */
+ 
+-export type AuthProvider = "email" | "google" | "azure" | "passkey" | "sso";
++export type AuthProvider =
++  | "email"
++  | "google"
++  | "azure"
++  | "passkey"
++  | "sso"
++  | "keycloak"; // K Garden: company Keycloak (OIDC), see apps/*/login.tsx
+ 
+ export const AUTH_PROVIDERS = getEnv("AUTH_PROVIDERS") ?? "email,google,azure";
+ 
