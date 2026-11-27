@@ -33,6 +33,12 @@ if ! kc get realms/kgarden >/dev/null 2>&1; then
 	echo "realm kgarden created"
 fi
 
+# Keycloak 24+ drops user attributes the user profile does not declare; the sync marks the accounts it
+# manages with kg_source=erpnext, so let admins (and the sync's service account) keep extra attributes.
+kc get users/profile -r kgarden --format json | python3 -c '
+import json,sys; p=json.load(sys.stdin); p["unmanagedAttributePolicy"]="ADMIN_EDIT"; print(json.dumps(p))' \
+	| kc update users/profile -r kgarden -f - >/dev/null
+
 client() { # clientId name redirect-uri... ; prints its secret
 	local id=$1 name=$2; shift 2
 	local uris; uris=$(printf '"%s",' "$@"); uris="[${uris%,}]"
@@ -53,6 +59,19 @@ setenv KC_CARBON_CLIENT_SECRET "$(client carbon 'Carbon CE (test)' 'https://api.
 setenv KC_OPENBOXES_CLIENT_SECRET "$(client openboxes 'OpenBoxes (test)' 'http://localhost:8022/openboxes/auth/login')"
 echo "clients erpnext, constructionerp, carbon, openboxes ready"
 
+# Service account for sync/access_sync.py: manage users and group membership in this realm only.
+sid=$(kc get clients -r kgarden -q clientId=kg-access-sync --fields id --format csv --noquotes | head -1)
+if [[ -z $sid ]]; then
+	kc create clients -r kgarden -s clientId=kg-access-sync -s name="ERPNext access sync" -s enabled=true \
+		-s protocol=openid-connect -s publicClient=false -s serviceAccountsEnabled=true \
+		-s standardFlowEnabled=false -s directAccessGrantsEnabled=false >/dev/null
+	sid=$(kc get clients -r kgarden -q clientId=kg-access-sync --fields id --format csv --noquotes | head -1)
+fi
+kc add-roles -r kgarden --uusername service-account-kg-access-sync --cclientid realm-management \
+	--rolename manage-users --rolename view-users --rolename query-users --rolename query-groups >/dev/null
+setenv KC_SYNC_CLIENT_SECRET "$(kc get "clients/$sid/client-secret" -r kgarden --fields value --format csv --noquotes)"
+echo "service account kg-access-sync ready"
+
 # Test people: username = employee code, email = their user in the app.
 person() { # code email first last
 	if [[ -z $(kc get users -r kgarden -q username="$1" --fields id --format csv --noquotes) ]]; then
@@ -60,13 +79,13 @@ person() { # code email first last
 			-s email="$2" -s firstName="$3" -s lastName="$4" >/dev/null
 	fi
 }
-person t0001 test.warehouse@example.com Test Warehouse
-person t0002 admin@example.com Test Production   # Carbon's first user (seeded admin)
-person t0003 test.store@example.com Test Store
+# Everyone else comes from ERPNext through sync/access_sync.py. t0002 stands for Carbon's seeded admin,
+# who is not an ERPNext user.
+person t0002 admin@example.com Test Production
 if [[ -z ${KC_TEST_USER_PASSWORD:-} ]]; then
 	KC_TEST_USER_PASSWORD=$(openssl rand -hex 8)
 	setenv KC_TEST_USER_PASSWORD "$KC_TEST_USER_PASSWORD"
 fi
-for u in t0001 t0002 t0003; do kc set-password -r kgarden --username $u --new-password "$KC_TEST_USER_PASSWORD" >/dev/null; done
+for u in t0002; do kc set-password -r kgarden --username $u --new-password "$KC_TEST_USER_PASSWORD" >/dev/null; done
 chmod 600 .env
-echo "test people t0001, t0002, t0003 ready; password in .env KC_TEST_USER_PASSWORD"
+echo "test person t0002 ready; password in .env KC_TEST_USER_PASSWORD"

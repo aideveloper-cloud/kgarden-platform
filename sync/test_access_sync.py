@@ -1,0 +1,68 @@
+import unittest
+
+from access_sync import Person, people_from_erpnext, plan_keycloak
+
+MANAGED = {"kg_source": ["erpnext"]}
+
+
+class PeopleFromErpnext(unittest.TestCase):
+    def test_reads_code_team_and_skips_bad_rows(self):
+        rows = [
+            {"name": "A@x.com", "kg_employee_code": "K1001", "kg_team": "ทีมคลัง", "enabled": 1, "first_name": "A"},
+            {"name": "b@x.com", "kg_employee_code": "k1001", "kg_team": "ทีมคลัง", "enabled": 1},  # same code
+            {"name": "c@x.com", "kg_employee_code": "bad code!", "kg_team": "ทีมคลัง", "enabled": 1},
+            {"name": "d@x.com", "kg_employee_code": "K1004", "kg_team": "ทีมอื่น", "enabled": 1},
+            {"name": "e@x.com", "kg_employee_code": None, "enabled": 1},             # no code: ignored
+            {"name": "f@x.com", "kg_employee_code": "K1006", "enabled": 1},          # no team: ignored
+        ]
+        people, skipped = people_from_erpnext(rows)
+        self.assertEqual([p.code for p in people], ["k1001"])
+        self.assertEqual(people[0].email, "a@x.com")
+        self.assertEqual(len(skipped), 3)
+
+
+class PlanKeycloak(unittest.TestCase):
+    def p(self, code, team="ทีมคลัง", enabled=True, email=None):
+        return Person(code, email or f"{code}@x.com", "F", "L", enabled, team)
+
+    def test_new_person_is_created_and_joins_team(self):
+        plan = plan_keycloak([self.p("k1")], [], {})
+        self.assertEqual([p.code for p in plan.create], ["k1"])
+        self.assertEqual(plan.join, [("k1", "ทีมคลัง")])
+
+    def test_team_change_moves_groups(self):
+        kc = [{"id": "1", "username": "k1", "email": "k1@x.com", "firstName": "F", "lastName": "L",
+               "enabled": True, "attributes": MANAGED}]
+        plan = plan_keycloak([self.p("k1", team="ทีมผลิต")], kc, {"ทีมคลัง": {"k1"}})
+        self.assertEqual(plan.join, [("k1", "ทีมผลิต")])
+        self.assertEqual(plan.leave, [("k1", "ทีมคลัง")])
+        self.assertEqual(plan.update, [])
+
+    def test_disabled_in_erpnext_disables_and_changed_email_updates(self):
+        kc = [{"id": "1", "username": "k1", "email": "old@x.com", "firstName": "F", "lastName": "L",
+               "enabled": True, "attributes": MANAGED}]
+        plan = plan_keycloak([self.p("k1", enabled=False)], kc, {"ทีมคลัง": {"k1"}})
+        self.assertEqual(plan.update[0][2], {"email": "k1@x.com", "enabled": False})
+
+    def test_gone_from_erpnext_is_disabled_only_if_managed(self):
+        kc = [{"id": "1", "username": "k9", "enabled": True, "attributes": MANAGED},
+              {"id": "2", "username": "t0001", "enabled": True, "attributes": {}}]
+        plan = plan_keycloak([], kc, {})
+        self.assertEqual(plan.disable, [("1", "k9")])
+
+    def test_email_owned_by_another_account_is_skipped(self):
+        kc = [{"id": "2", "username": "t0001", "email": "k1@x.com", "enabled": True, "attributes": {}}]
+        plan = plan_keycloak([self.p("k1")], kc, {})
+        self.assertEqual(plan.create, [])
+        self.assertIn("t0001", plan.skipped[0][1])
+
+    def test_hand_made_account_is_left_alone(self):
+        kc = [{"id": "2", "username": "k1", "enabled": True, "attributes": {}}]
+        plan = plan_keycloak([self.p("k1")], kc, {})
+        self.assertEqual(plan.create, [])
+        self.assertEqual(plan.join, [])
+        self.assertEqual(plan.skipped[0][0], "k1")
+
+
+if __name__ == "__main__":
+    unittest.main()

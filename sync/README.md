@@ -1,0 +1,42 @@
+# Access sync (`access_sync.py`)
+
+ERPNext owns people; Keycloak owns sign-in and which apps a team may open (see `poc/keycloak`).
+This job makes Keycloak follow ERPNext and makes sure the apps that need their own account have one.
+
+| ERPNext (User form) | Keycloak | Apps |
+|---|---|---|
+| รหัสพนักงาน `kg_employee_code` | username (lower case) | OpenBoxes username |
+| ทีม `kg_team` | member of that team group only | OpenBoxes account if the team uses OpenBoxes |
+| enabled | enabled | — |
+| email, first/last name | email (verified), names | OpenBoxes email, names |
+
+- Only people with both an employee code and a team are synced: no team, no access.
+- New people get a temporary password (changed at first sign-in), appended to `--password-file`
+  (mode 600) as `code<TAB>email<TAB>password` for HR to hand out. Never printed.
+- Only Keycloak accounts this job created (attribute `kg_source=erpnext`) are changed or disabled;
+  someone gone from the list is disabled, not deleted. An email already used by another Keycloak
+  account is reported and skipped.
+- OpenBoxes has no user API: the job uses OpenBoxes' own user form as a local admin, sets a random
+  password nobody knows (sign-in is through Keycloak) and switches the account on (the form always
+  creates it inactive). Accounts are not switched off when someone leaves the team: Keycloak already
+  refuses them. Roles and locations inside OpenBoxes are still set by hand.
+- Errors for one person do not stop the others; the exit code is 1 if anything failed.
+- Carbon accounts are not created yet (Carbon CE has no user API; invite them in Carbon).
+
+ERPNext side: `kgarden.access.people.people` (kgarden app), callable only by a `KG Access Service`
+account; `kg.sync@example.com` is provisioned by `kg.sh provision` (`KG_SYNC_API_KEY/SECRET`).
+Keycloak side: client `kg-access-sync` with a service account (`poc/keycloak/setup-realm.sh`).
+
+```bash
+export ERPNEXT_URL=http://erp.localhost:8000 ERPNEXT_API_KEY=... ERPNEXT_API_SECRET=...
+export KEYCLOAK_URL=http://localhost:8020 KEYCLOAK_REALM=kgarden KEYCLOAK_CLIENT_ID=kg-access-sync KEYCLOAK_CLIENT_SECRET=...
+export OPENBOXES_URL=http://localhost:8022 OPENBOXES_USERNAME=... OPENBOXES_PASSWORD=...   # optional
+python3 sync/access_sync.py --dry-run
+python3 sync/access_sync.py --password-file ~/secure/new-passwords.tsv
+python3 -m unittest discover -s sync      # plan logic
+```
+
+Tested 2026-11-27 on the Phase 0 stack: three people created and put in their team groups, OpenBoxes
+account for the warehouse person, a second run changes nothing, a team change moves the groups, a
+person disabled in ERPNext is disabled in Keycloak. K1002 signed in to OpenBoxes after changing the
+temporary password.

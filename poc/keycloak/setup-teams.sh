@@ -86,6 +86,4 @@ join() { # username team
 	[[ -n $uid && -n $gid ]] && kc update "users/$uid/groups/$gid" -r $R -s realm=$R -s userId="$uid" -s groupId="$gid" -n
 	echo "$1 in $2"
 }
-join t0001 ทีมก่อสร้าง
 join t0002 ทีมผลิต
-join t0003 ทีมคลัง
