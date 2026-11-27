@@ -31,3 +31,17 @@ cd ~/server/apps/kgarden-poc && docker compose down -v      # Keycloak + OpenBox
 docker exec kgf-postgres psql -U kgf -c 'DROP DATABASE kgarden_keycloak' -c 'DROP ROLE kgarden_keycloak'
 colima delete carbon                                          # Carbon, its VM and data
 ```
+
+## Sign-in through Keycloak (tested 2026-11-27)
+
+`poc/keycloak/setup-realm.sh` (run on ServerKG in `~/server/apps/kgarden-poc`) creates realm `kgarden`,
+OIDC clients `erpnext` and `constructionerp` for the local dev copies, and test person `t0001`
+(email test.warehouse@example.com). Client secrets and the test password go into that `.env` only.
+Through `ssh -L 8020:127.0.0.1:8020`, the issuer is `http://localhost:8020/realms/kgarden`.
+
+| App | Result | How |
+|---|---|---|
+| ERPNext (erp.localhost) | works | Social Login Key `keycloak` (Custom, base URL the realm, userinfo endpoint, sign-ups Deny); matched by email. Left disabled after the test. |
+| ConstructionERP (local) | works | its own OIDC settings via env (`OIDC_ISSUER_URL`, `OIDC_CLIENT_ID/SECRET`, `OIDC_SCOPES="openid email profile"`, `KGARDEN_ACCESS_ENABLED=false`). In `vite dev` React StrictMode posts the callback twice; Keycloak then revokes the session, so test with one POST or a production build. Roles and project scopes still come from ERPNext's `kg_*` claims: Keycloak needs mappers for them. |
+| OpenBoxes v0.9.9 | no | `UserService.authenticate` checks its own database only; the LDAP block in application.yml is not used. |
+| Carbon CE | no | the login screen offers only Google and Azure; SAML SSO is Enterprise-only. GoTrue has a Keycloak provider, but Carbon needs a button for it (code change). |
