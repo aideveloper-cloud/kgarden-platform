@@ -70,12 +70,16 @@ services:
       DATASOURCE_PASSWORD: ${OPENBOXES_DB_PASSWORD:?}
       GRAILS_SERVER_URL: ${OPENBOXES_URL:-http://localhost:8022/openboxes/}
       JAVA_TOOL_OPTIONS: -Xms512m -Xmx1024m -XX:+UseParallelGC -Djava.awt.headless=true
-      # K Garden patch: /openboxes/auth/login goes to Keycloak (?local=1 keeps the password form)
+      # K Garden patches: /openboxes/auth/login goes to Keycloak. Password sign-in (?local=1, /api/login)
+      # only for the usernames in KG_LOCAL_LOGIN_USERS (break-glass admin, the bridge's service account).
       OIDC_ISSUER: ${KEYCLOAK_BROWSER_URL:-http://localhost:8020}/realms/kgarden
       OIDC_INTERNAL_ISSUER: http://keycloak:8080/realms/kgarden
       OIDC_CLIENT_ID: openboxes
       OIDC_CLIENT_SECRET: ${KC_OPENBOXES_CLIENT_SECRET:-}
       OIDC_REDIRECT_URI: ${OPENBOXES_URL:-http://localhost:8022/openboxes/}auth/login
+      KG_LOCAL_LOGIN_USERS: ${OPENBOXES_LOCAL_LOGIN_USERS:-admin}
+      # after sign-out Keycloak sends the person here (default: OIDC_REDIRECT_URI?loggedOut=1)
+      OIDC_POST_LOGOUT_REDIRECT_URI: ${OPENBOXES_URL:-http://localhost:8022/openboxes/}auth/login?loggedOut=1
       TZ: Asia/Bangkok
     ports: ["127.0.0.1:${OPENBOXES_PORT:-8022}:8080"]
     volumes: [openboxes-uploads:/app/uploads]

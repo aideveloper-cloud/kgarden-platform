@@ -57,6 +57,9 @@ setenv KC_ERPNEXT_CLIENT_SECRET "$(client erpnext 'ERPNext (local dev)' 'http://
 setenv KC_CERP_CLIENT_SECRET "$(client constructionerp 'ConstructionERP (local dev)' 'http://127.0.0.1:5173/auth/oidc/callback' 'http://localhost:5173/auth/oidc/callback')"
 setenv KC_CARBON_CLIENT_SECRET "$(client carbon 'Carbon CE (test)' 'http://api.carbon.localhost:8086/auth/v1/callback')"
 setenv KC_OPENBOXES_CLIENT_SECRET "$(client openboxes 'OpenBoxes (test)' 'http://localhost:8022/openboxes/auth/login')"
+# OpenBoxes sign-out (patch 0002) ends the Keycloak session and comes back to its signed-out page
+ob=$(kc get clients -r kgarden -q clientId=openboxes --fields id --format csv --noquotes | head -1)
+kc update "clients/$ob" -r kgarden -s 'attributes."post.logout.redirect.uris"=http://localhost:8022/openboxes/auth/login?loggedOut=1' >/dev/null
 echo "clients erpnext, constructionerp, carbon, openboxes ready"
 
 # Service account for sync/access_sync.py: manage users and group membership in this realm only.

@@ -1,0 +1,262 @@
+diff --git a/grails-app/controllers/org/pih/warehouse/api/ApiController.groovy b/grails-app/controllers/org/pih/warehouse/api/ApiController.groovy
+index abf3444..8616a3f 100644
+--- a/grails-app/controllers/org/pih/warehouse/api/ApiController.groovy
++++ b/grails-app/controllers/org/pih/warehouse/api/ApiController.groovy
+@@ -41,6 +41,13 @@ class ApiController {
+     GitProperties gitProperties
+ 
+     def login() {
++        // K Garden: with Keycloak on, only KG_LOCAL_LOGIN_USERS (e.g. the bridge's service account) may
++        // sign in with a password here; a new session id is issued first.
++        if (!org.pih.warehouse.user.AuthController.kgLocalLoginAllowed(request.JSON.username as String)) {
++            render([status: 401, text: "Authentication failed"])
++            return
++        }
++        org.pih.warehouse.user.AuthController.kgRotateSession(request)
+         def username = request.JSON.username
+         def password = request.JSON.password
+         if (userService.authenticate(username, password)) {
+diff --git a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+index 215ce1c..ac4f7e1 100644
+--- a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
++++ b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+@@ -50,6 +50,12 @@ class AuthController {
+     def login() {
+         // K Garden: sign in through the company Keycloak (OIDC) when OIDC_CLIENT_ID is set. The callback
+         // comes back to this action (?code=...), which needs no session. ?local=1 keeps the password form.
++        // Back from sign-out: straight to Keycloak's form. prompt=login makes Keycloak ask for the password
++        // even if a session there somehow survived, so sign-out never turns into a silent sign-in.
++        if (kgOidcEnabled() && !session.user && params.loggedOut) {
++            kgOidcRedirect(false, true)
++            return
++        }
+         if (kgOidcEnabled() && !session.user && !params.local) {
+             if (params.code) {
+                 kgOidcCallback()
+@@ -75,6 +81,17 @@ class AuthController {
+      * Performs the authentication logic.
+      */
+     def handleLogin() {
++        // K Garden: with Keycloak on, the password form is only for the accounts in KG_LOCAL_LOGIN_USERS
++        // (break-glass admin, service accounts). A new session id is issued before signing in.
++        if (!kgLocalLoginAllowed(params.username as String)) {
++            kgOidcFail("Password sign-in is turned off: please sign in with Keycloak",
++                    "ปิดการเข้าสู่ระบบด้วยรหัสผ่านแล้ว กรุณาเข้าสู่ระบบด้วยบัญชี K Garden")
++            return
++        }
++        if (kgOidcEnabled()) {
++            log.info "K Garden password sign-in attempt by allow-listed account " + params.username
++        }
++        kgRotateSession(request)
+         def userInstance = User.findByUsernameOrEmail(params.username, params.username)
+         if (userInstance) {
+ 
+@@ -144,23 +161,60 @@ class AuthController {
+     // OIDC_ISSUER           realm address the browser uses, e.g. http://localhost:8020/realms/kgarden
+     // OIDC_INTERNAL_ISSUER  the same realm as this server reaches it (default OIDC_ISSUER)
+     // OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI (.../openboxes/auth/login)
+-    // The person is matched by username = preferred_username (employee code), else by email.
++    // OIDC_POST_LOGOUT_REDIRECT_URI  where Keycloak sends the person after sign-out (default
++    //                       OIDC_REDIRECT_URI?loggedOut=1); must be a valid post logout redirect URI of the client
++    // KG_LOCAL_LOGIN_USERS   comma-separated usernames that may still use a password (break-glass admin,
++    //                       the bridge's service account); everyone else must use Keycloak
++    // The person is matched by username = preferred_username (employee code), else by a verified email.
++
++    private static final int KG_OIDC_MAX_PENDING = 5
++    private static final long KG_OIDC_PENDING_MS = 10 * 60 * 1000L
+ 
+     private static String kgEnv(String name) {
+         String v = System.getenv(name)
+         return v?.trim() ? v.trim() : null
+     }
+ 
+-    private boolean kgOidcEnabled() {
++    static boolean kgOidcEnabled() {
+         return kgEnv("OIDC_CLIENT_ID") && kgEnv("OIDC_ISSUER")
+     }
+ 
+-    private void kgOidcRedirect() {
+-        String state = UUID.randomUUID().toString()
+-        session.kgOidcState = state
+-        String q = [client_id: kgEnv("OIDC_CLIENT_ID"), response_type: "code", scope: "openid",
+-                    redirect_uri: kgEnv("OIDC_REDIRECT_URI"), state: state]
+-                .collect { k, v -> k + "=" + URLEncoder.encode(v, "UTF-8") }.join("&")
++    // Password sign-in (auth/handleLogin, api/login) is open to everyone only while Keycloak is off.
++    static boolean kgLocalLoginAllowed(String login) {
++        if (!kgOidcEnabled()) {
++            return true
++        }
++        if (!login?.trim()) {
++            return false
++        }
++        Set allowed = (kgEnv("KG_LOCAL_LOGIN_USERS") ?: "").split(",")*.trim().findAll { it }*.toLowerCase() as Set
++        User user = User.findByUsernameOrEmail(login.trim(), login.trim())
++        return user?.username && allowed.contains(user.username.toLowerCase())
++    }
++
++    // New session id before a session becomes signed in (no session fixation); attributes are kept.
++    static void kgRotateSession(javax.servlet.http.HttpServletRequest req) {
++        req.getSession(true)
++        req.changeSessionId()
++    }
++
++    // A retry (after a sign-in OpenBoxes no longer knows) marks its state "r.", so it is retried only once.
++    private void kgOidcRedirect(boolean retry = false, boolean askPassword = false) {
++        String state = (retry ? "r." : "") + UUID.randomUUID().toString()
++        String nonce = UUID.randomUUID().toString()
++        // Several sign-ins may be pending at once (two tabs): keep the newest few, each usable once.
++        Map pending = (session.kgOidcPending ?: [:]) as LinkedHashMap
++        pending[state] = [nonce: nonce, at: System.currentTimeMillis()]
++        while (pending.size() > KG_OIDC_MAX_PENDING) {
++            pending.remove(pending.keySet().iterator().next())
++        }
++        session.kgOidcPending = pending
++        Map p = [client_id: kgEnv("OIDC_CLIENT_ID"), response_type: "code", scope: "openid profile email",
++                 redirect_uri: kgEnv("OIDC_REDIRECT_URI"), state: state, nonce: nonce]
++        if (askPassword) {
++            p.prompt = "login"
++        }
++        String q = p.collect { k, v -> k + "=" + URLEncoder.encode(v, "UTF-8") }.join("&")
+         redirect(url: kgEnv("OIDC_ISSUER") + "/protocol/openid-connect/auth?" + q)
+     }
+ 
+@@ -188,17 +242,38 @@ class AuthController {
+         return (Map) new groovy.json.JsonSlurper().parseText(new String(payload, "UTF-8"))
+     }
+ 
+-    private void kgOidcFail(String message) {
+-        log.warn "Keycloak sign-in failed: " + message
+-        flash.message = message
+-        redirect(controller: "auth", action: "login", params: [local: 1])
++    // message (English) goes to the log; the person reads the Thai text, with the English underneath.
++    private void kgOidcFail(String message, String thai = null) {
++        log.warn "K Garden sign-in refused: " + message
++        kgPage(403, message, thai, "เข้าสู่ระบบอีกครั้ง")
++    }
++
++    private void kgPage(int status, String message, String thai, String button) {
++        response.status = status
++        String retry = g.createLink(controller: "auth", action: "login")
++        render(contentType: "text/html", encoding: "UTF-8", text: "<!doctype html><html lang=\"th\"><meta charset=\"utf-8\">" +
++                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>OpenBoxes</title>" +
++                "<body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;line-height:1.6\">" +
++                "<p style=\"font-size:1.1rem\">" + (thai ?: message).encodeAsHTML() + "</p>" +
++                (thai ? "<p style=\"color:#666;font-size:.85rem\">" + message.encodeAsHTML() + "</p>" : "") +
++                "<p><a href=\"" + retry + "\" style=\"display:inline-block;padding:.5rem 1rem;background:#2563eb;color:#fff;" +
++                "border-radius:6px;text-decoration:none\">" + button + "</a></p></body></html>")
+     }
+ 
+     private void kgOidcCallback() {
+-        String expected = session.kgOidcState
+-        session.kgOidcState = null
+-        if (!expected || expected != params.state) {
+-            kgOidcFail("Sign-in expired, please try again")
++        Map pending = (session.kgOidcPending ?: [:]) as LinkedHashMap
++        Map started = params.state ? (Map) pending.remove(params.state as String) : null
++        session.kgOidcPending = pending
++        String expectedNonce = started?.nonce
++        if (!started || System.currentTimeMillis() - (started.at as long) > KG_OIDC_PENDING_MS) {
++            // OpenBoxes restarted, or the Keycloak page sat open too long: ask Keycloak once more (an open
++            // Keycloak session signs the person in without a form). A retry that fails again shows the page.
++            if (!(params.state as String ?: "").startsWith("r.")) {
++                log.info "K Garden sign-in: unknown or expired sign-in, asking Keycloak again"
++                kgOidcRedirect(true)
++                return
++            }
++            kgOidcFail("Sign-in expired, please try again", "การเข้าสู่ระบบหมดเวลา กรุณากดเข้าสู่ระบบอีกครั้ง")
+             return
+         }
+         String base = kgEnv("OIDC_INTERNAL_ISSUER") ?: kgEnv("OIDC_ISSUER")
+@@ -209,30 +284,35 @@ class AuthController {
+         Map token = kgHttpJson(base + "/protocol/openid-connect/token", "POST", form,
+                 ["Content-Type": "application/x-www-form-urlencoded"])
+         if (token.status != 200 || !token.json?.access_token) {
+-            kgOidcFail("Keycloak did not accept the sign-in (" + token.status + ")")
++            kgOidcFail("Keycloak did not accept the sign-in (" + token.status + ")", "Keycloak ไม่รับการเข้าสู่ระบบครั้งนี้ กรุณาลองใหม่")
+             return
+         }
+         // The ID token came straight from Keycloak's token endpoint (server to server), so its claims are
+         // read without checking the signature; issuer and audience are still checked.
+         Map claims = kgJwtClaims(token.json.id_token as String)
+-        if (claims.iss != kgEnv("OIDC_ISSUER") || !(kgEnv("OIDC_CLIENT_ID") in [claims.aud].flatten())) {
+-            kgOidcFail("Keycloak sign-in could not be verified")
++        if (claims.iss != kgEnv("OIDC_ISSUER") || !(kgEnv("OIDC_CLIENT_ID") in [claims.aud].flatten())
++                || !expectedNonce || claims.nonce != expectedNonce) {
++            kgOidcFail("Keycloak sign-in could not be verified", "ตรวจสอบการเข้าสู่ระบบจาก Keycloak ไม่ผ่าน กรุณาลองใหม่")
+             return
+         }
+         String username = claims.preferred_username
+         String email = claims.email
+         User userInstance = username ? User.findByUsername(username) : null
+-        if (!userInstance && email) {
++        if (!userInstance && email && claims.email_verified == true) {
+             userInstance = User.findByEmail(email)
+         }
+         if (!userInstance) {
+-            kgOidcFail("No OpenBoxes account for " + (username ?: email ?: "this person"))
++            kgOidcFail("No OpenBoxes account for " + (username ?: email ?: "this person"),
++                    "ยังไม่มีบัญชี OpenBoxes สำหรับ " + (username ?: email ?: "ผู้ใช้นี้") + " กรุณาติดต่อผู้ดูแลระบบ")
+             return
+         }
+         if (!userInstance.active) {
+-            kgOidcFail("${warehouse.message(code: 'auth.accountRequestUnderReview.message')}")
++            kgOidcFail("${warehouse.message(code: 'auth.accountRequestUnderReview.message')}", "บัญชี OpenBoxes นี้ยังไม่เปิดใช้งาน กรุณาติดต่อผู้ดูแลระบบ")
+             return
+         }
++        kgRotateSession(request)
++        log.info "K Garden sign-in through Keycloak: " + userInstance.username
++        session.kgOidcIdToken = token.json.id_token
+         session.timezone = TimeZone.getTimeZone(userInstance.timezone ?: "Asia/Bangkok")
+         session.user = userInstance
+         session.userName = userInstance.username
+@@ -258,8 +338,24 @@ class AuthController {
+             session.activeUserId = null
+             redirect(controller: "dashboard", action: "index")
+         } else {
++            // K Garden: end the Keycloak session as well, or /auth/login would sign the person straight back in.
++            String idToken = session.kgOidcIdToken
++            String who = session.user?.username
+             flash.message = "${warehouse.message(code: 'auth.logoutSuccess.message')}"
+             session.invalidate()
++            if (kgOidcEnabled()) {
++                String back = kgEnv("OIDC_POST_LOGOUT_REDIRECT_URI") ?: (kgEnv("OIDC_REDIRECT_URI") + "?loggedOut=1")
++                if (idToken) {
++                    log.info "K Garden sign-out: " + who + " (Keycloak session ended)"
++                    String q = [id_token_hint: idToken, client_id: kgEnv("OIDC_CLIENT_ID"), post_logout_redirect_uri: back]
++                            .collect { k, v -> k + "=" + URLEncoder.encode(v, "UTF-8") }.join("&")
++                    redirect(url: kgEnv("OIDC_ISSUER") + "/protocol/openid-connect/logout?" + q)
++                } else {
++                    log.info "K Garden sign-out: " + who + " (password sign-in, no Keycloak session)"
++                    redirect(url: back)
++                }
++                return
++            }
+             redirect(action: 'login')
+         }
+     }
+@@ -269,6 +365,12 @@ class AuthController {
+      * Allow user to register a new account
+      */
+     def signup() {
++        // K Garden: accounts come from the access sync while Keycloak is on
++        if (kgOidcEnabled()) {
++            kgOidcFail("Sign-up is turned off: ask the system administrator for access",
++                    "ปิดการสมัครใช้งาน บัญชีสร้างจากระบบสิทธิ์ของ K Garden กรุณาติดต่อผู้ดูแลระบบ")
++            return
++        }
+         Boolean enabled = grailsApplication.config.openboxes.signup.enabled?:false
+         if (!enabled) {
+             flash.message = "Apologies, but the signup feature is disabled on your system. " +
+@@ -288,6 +390,12 @@ class AuthController {
+      */
+     @Transactional
+     def handleSignup() {
++        // K Garden: accounts come from the access sync while Keycloak is on
++        if (kgOidcEnabled()) {
++            kgOidcFail("Sign-up is turned off: ask the system administrator for access",
++                    "ปิดการสมัครใช้งาน บัญชีสร้างจากระบบสิทธิ์ของ K Garden กรุณาติดต่อผู้ดูแลระบบ")
++            return
++        }
+         def userInstance = new User()
+         if ("POST".equalsIgnoreCase(request.getMethod())) {
+             userInstance.properties = params
