@@ -5,6 +5,7 @@ Deployment and end-to-end tests for the K Garden stack around ERPNext (with the 
 ```
 deploy/   The K Garden ERPNext stack on ServerKG (compose, kg.sh, image build); see deploy/README.md
 scripts/  End-to-end tests of sign-in and app access against a LOCAL ERPNext (never production)
+services/openboxes-bridge/  Rust: ERPNext items -> OpenBoxes, OpenBoxes stock -> ERPNext (mirrored ledger)
 ```
 
 **Retired 2026-11-27:** the Go MES (`services/mes`), the floor tablet UI (`apps/floor`) and the Go
