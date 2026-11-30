@@ -25,6 +25,11 @@ Notes
 - OpenBoxes starts with its default `admin` / `password`: change it before anyone else uses it.
 - Idle memory on 2026-11-27: Keycloak ~465 MB, OpenBoxes + MariaDB ~1.4 GB, Carbon ~1.8 GB (17 services).
 
+K Garden depots in OpenBoxes (idempotent; names = ERPNext warehouse without " - KG", number = WMS code):
+`OPENBOXES_URL=... OPENBOXES_ADMIN_PASSWORD=... python3 poc/openboxes/setup-depots.py` creates โกดังพระนอน
+(WH-PHRANON), โกดังเดชา / ผลิตตะแกรง (WH-DECHA-MESH), โกดังเดชา / ผลิตเสา+ประตู (WH-DECHA-POST) and โกดังโชคดี
+(WH-CHOKDEE), and makes OpenBoxes' seed depot "Main Warehouse" inactive so nobody can choose it. ERPNext needs the same four warehouses; โกดังโชคดี - KG was missing on the local site (added 2026-11-30).
+
 Remove everything
 ```bash
 cd ~/server/apps/kgarden-poc && docker compose down -v      # Keycloak + OpenBoxes
