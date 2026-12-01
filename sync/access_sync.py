@@ -34,15 +34,18 @@ from dataclasses import dataclass, field
 TEAMS = ["ทีมบัญชี", "ทีมก่อสร้าง", "ทีมคลัง", "ทีมผลิต", "ผู้ดูแลระบบ"]
 # KG App code (ERPNext) -> Keycloak client. Each client's protocol mappers turn the person's
 # kg_<client>_* attributes into the kg_role / kg_scopes / kg_scope_refs claims (setup-teams.sh).
-APP_CLIENTS = {"ERPNEXT": "erpnext", "CERP": "constructionerp", "OPENBOXES": "openboxes", "CARBON": "carbon"}
-# KG role -> Carbon employee type (by name). Carbon CE has only "Admin": the other types need
-# Enterprise (PERMISSIONS); until then a person whose type is missing is not invited (no silent Admin).
-CARBON_ROLE_TYPES = {"operator": "พนักงานผลิต", "supervisor": "หัวหน้างานผลิต", "admin": "Admin", "superadmin": "Admin"}
+APP_CLIENTS = {"ERPNEXT": "erpnext", "CERP": "constructionerp", "OPENBOXES": "openboxes", "OPENMES": "openmes"}
+# KG role -> OpenMES role (production moved from Carbon to OpenMES on 2026-11-30)
+OPENMES_ROLES = {"operator": "Operator", "supervisor": "Supervisor", "admin": "Admin", "superadmin": "Admin"}
 # KG role -> OpenBoxes role (ids seeded by OpenBoxes: 1 Admin, 2 Manager, 3 Browser, 4 Assistant)
 OPENBOXES_ROLES = {"operator": "4", "supervisor": "2", "admin": "1", "superadmin": "1"}
-# Teams whose people need an OpenBoxes / Carbon account (same as their Keycloak group roles).
+# Teams whose people need an OpenBoxes / OpenMES account (same as their Keycloak group roles).
 OPENBOXES_TEAMS = {"ทีมคลัง", "ผู้ดูแลระบบ"}
-CARBON_TEAMS = {"ทีมผลิต", "ผู้ดูแลระบบ"}
+OPENMES_TEAMS = {"ทีมผลิต", "ผู้ดูแลระบบ"}
+CERP_TEAMS = {"ทีมก่อสร้าง", "ผู้ดูแลระบบ"}
+# KG role (ERPNext User form, app CERP) -> ConstructionERP role; same map as ConstructionERP's own kgarden_access.
+CERP_ROLES = {"superadmin": "admin", "admin": "admin", "project_manager": "manager", "approver": "manager",
+              "accountant": "editor", "purchaser": "editor", "viewer": "viewer"}
 SOURCE = "erpnext"
 
 
@@ -318,50 +321,114 @@ class OpenBoxes:
             raise RuntimeError(f"OpenBoxes did not update user {user_id} (ended at {url})")
 
 
-class Carbon:
-    """Carbon CE has no API for this (API keys are Enterprise), so the sync works like a person:
-    it signs in as its own Carbon admin and uses Carbon's invite form, which runs Carbon's own
-    inviteEmployee. The sign-in is minted with the stack's service-role key (GoTrue admin: magic link,
-    verified at once) and turned into a Carbon session by Carbon's /callback. Reading who exists uses
-    the same key on the REST API (read only).
-
-    The employee type follows the person's Carbon role on the User form (CARBON_ROLE_TYPES). Carbon CE
-    has a single type ("Admin"); the others come with Enterprise (PERMISSIONS, planned). A person
-    whose type does not exist is not invited, so nobody becomes Admin by accident."""
+class OpenMes:
+    """OpenMES accounts through its admin API, signed in as its local admin (password sign-in is allowed only
+    for KG_LOCAL_LOGIN_USERS; everyone else signs in through Keycloak, matched by username = employee code)."""
 
     def __init__(self):
-        self.api = env("CARBON_API_URL").rstrip("/")
-        self.key = env("CARBON_SERVICE_ROLE_KEY")
-        admin = env("CARBON_ADMIN_EMAIL")
-        gt = Http(self.api, {"apikey": self.key, "Authorization": f"Bearer {self.key}"})
-        _, link, _ = gt.call("POST", "/auth/v1/admin/generate_link", {"type": "magiclink", "email": admin})
-        _, session, _ = gt.call("POST", "/auth/v1/verify", {"type": "magiclink", "token_hash": link["hashed_token"]})
-        self.erp = Http(env("CARBON_URL").rstrip("/"), cookies=True)
-        status, _, url = self.erp.call("POST", "/callback", form={
-            "refreshToken": session["refresh_token"], "userId": session["user"]["id"], "redirectTo": "/"})
-        if "/login" in url:
-            sys.exit("Carbon refused the sync account's session")
-        self.rest = Http(self.api + "/rest/v1", {"apikey": self.key, "Authorization": f"Bearer {self.key}"})
+        base = env("OPENMES_URL").rstrip("/")
+        _, data, _ = Http(base).call("POST", "/api/auth/login", {
+            "username": env("OPENMES_ADMIN_USERNAME", "admin"), "password": env("OPENMES_ADMIN_PASSWORD")}, ok=(200,))
+        token = (data or {}).get("data", {}).get("token") if isinstance(data, dict) else None
+        if not token:
+            sys.exit("OpenMES refused the sync account's sign-in")
+        self.h = Http(base + "/api/v1", {"Authorization": f"Bearer {token}", "Accept": "application/json"})
 
-    def emails(self) -> set:
-        _, rows, _ = self.rest.call("GET", "/user?select=email")
-        return {(r.get("email") or "").lower() for r in rows}
+    def users(self) -> dict:
+        _, data, _ = self.h.call("GET", "/users?per_page=10000")
+        rows = data.get("data", data) if isinstance(data, dict) else data
+        return {(r.get("username") or "").lower(): r for r in rows if isinstance(r, dict)}
 
-    def defaults(self) -> tuple:
-        """(employee type name -> id, location id)."""
-        _, types, _ = self.rest.call("GET", "/employeeType?select=id,name&order=name")
-        _, locs, _ = self.rest.call("GET", "/location?select=id,name&order=name")
-        if not types or not locs:
-            sys.exit("Carbon has no employee type or location yet (finish onboarding first)")
-        loc = next((l["id"] for l in locs if l["name"] == os.environ.get("CARBON_LOCATION", "")), locs[0]["id"])
-        return {t["name"]: t["id"] for t in types}, loc
+    def create(self, p: Person, role: str) -> None:
+        body = {"name": " ".join(x for x in (p.first_name, p.last_name) if x) or p.code, "username": p.code,
+                "email": p.email, "password": secrets.token_urlsafe(24) + "aA1!",   # never used: Keycloak signs in
+                "role": role, "account_type": "user"}
+        status, data, _ = self.h.call("POST", "/users", body, ok=(200, 201, 422))
+        if status == 422 and "name" in str((data or {}).get("errors", {})):
+            body["name"] = p.code   # OpenMES names take letters, digits and spaces only (no Thai vowel / tone marks)
+            status, data, _ = self.h.call("POST", "/users", body, ok=(200, 201, 422))
+        if status == 422:
+            raise RuntimeError(f"OpenMES did not create {p.code}: {(data or {}).get('errors')}")
 
-    def invite(self, p: Person, etype: str, loc: str) -> None:
-        _, _, url = self.erp.call("POST", "/x/users/employees/new", form={
-            "email": p.email, "firstName": p.first_name or p.code, "lastName": p.last_name or "-",
-            "employeeType": etype, "locationId": loc})
-        if "/employees/new" in url or "/login" in url:
-            raise RuntimeError(f"Carbon did not invite {p.code} (ended at {url})")
+    def lines(self) -> list:
+        _, data, _ = self.h.call("GET", "/lines?per_page=500")
+        rows = data.get("data", data) if isinstance(data, dict) else data
+        return [r for r in rows if isinstance(r, dict) and r.get("is_active", True)]
+
+    def join_lines(self, user_id: int, line_ids: list) -> list:
+        """Add the person to these lines (never removes anyone: Keycloak already refuses people who left).
+        OpenMES' assignment call replaces a line's whole list, so it is read first. Returns the lines joined."""
+        joined = []
+        for lid in line_ids:
+            _, line, _ = self.h.call("GET", f"/lines/{lid}")
+            line = line.get("data", line) if isinstance(line, dict) else {}
+            members = [u["id"] for u in line.get("users", [])]
+            if user_id in members:
+                continue
+            self.h.call("POST", f"/lines/{lid}/users", {"user_ids": members + [user_id]})
+            joined.append(line.get("code", lid))
+        return joined
+
+
+class Cerp:
+    """ConstructionERP accounts through its admin API, signed in as its sync account (employee code CERP_SYNC_CODE,
+    allowed to use a password through ConstructionERP's KGARDEN_LOCAL_LOGIN). Everyone else signs in through
+    Keycloak; ConstructionERP matches them by employee code (stored upper case there)."""
+
+    def __init__(self):
+        base = env("CERP_URL").rstrip("/")
+        _, data, _ = Http(base).call("POST", "/api/v1/users/auth/login/", {
+            "email": env("CERP_SYNC_CODE", "KGSYNC"), "password": env("CERP_SYNC_PASSWORD")}, ok=(200,))
+        token = data.get("access_token") if isinstance(data, dict) else None
+        if not token:
+            sys.exit("ConstructionERP refused the sync account's sign-in")
+        self.h = Http(base + "/api/v1/users", {"Authorization": f"Bearer {token}", "Accept": "application/json"})
+
+    def users(self) -> dict:
+        """employee code (lower case) -> account"""
+        _, data, _ = self.h.call("GET", "/?limit=500")
+        rows = data if isinstance(data, list) else (data or {}).get("items", [])
+        return {(r.get("employee_code") or "").lower(): r for r in rows if isinstance(r, dict) and r.get("employee_code")}
+
+    def create(self, p: Person, role: str) -> None:
+        body = {"employee_code": p.code.upper(), "email": p.email or None, "role": role, "locale": "th",
+                "full_name": " ".join(x for x in (p.first_name, p.last_name) if x) or p.code.upper(),
+                "password": secrets.token_urlsafe(24) + "a1"}   # never used: Keycloak signs in
+        self.h.call("POST", "/", body, ok=(200, 201))
+
+    def update(self, user_id: str, changes: dict) -> None:
+        self.h.call("PATCH", f"/{user_id}", changes, ok=(200,))
+
+
+def plan_cerp(people: list, accounts: dict, roles: dict) -> tuple:
+    """(create [(Person, role)], update [(account id, code, {changes})], skipped [(code, why)]).
+    Accounts are matched by employee code. A person in a ConstructionERP team gets the role from the User form;
+    an account whose person left those teams, lost the CERP row or was disabled in ERPNext is switched off.
+    Accounts without a person in ERPNext (the sync account, admins made by hand) are left alone."""
+    create, update, skipped = [], [], []
+    for p in people:
+        acct = accounts.get(p.code)
+        role = roles.get((p.access.get("CERP") or {}).get("role") or "")
+        if p.superadmin:
+            role = roles.get("superadmin", role)
+        wanted = p.enabled and p.team in CERP_TEAMS and bool(role)
+        if acct is None:
+            if wanted:
+                create.append((p, role))
+            elif p.enabled and p.team in CERP_TEAMS:
+                skipped.append((p.code, "no ConstructionERP role on the User form"))
+            continue
+        changes = {}
+        if wanted:
+            if acct.get("role") != role:
+                changes["role"] = role
+            if not acct.get("is_active"):
+                changes["is_active"] = True
+        elif acct.get("is_active"):
+            changes["is_active"] = False
+        if changes:
+            update.append((acct["id"], p.code, changes))
+    return create, update, skipped
 
 
 # ---------------------------------------------------------------- run
@@ -401,29 +468,33 @@ def run(dry_run: bool, password_file: str) -> int:
             print(f"  openboxes create {p.code}")
     else:
         ob_new = []
-    cb_people = [p for p in people if p.team in CARBON_TEAMS and p.enabled and p.email]
-    cb = None
-    if cb_people and os.environ.get("CARBON_URL"):
-        cb = Carbon()
-        known = cb.emails()
-        cb_new = [p for p in cb_people if p.email not in known]
-        types, _ = cb.defaults()
-        role_types = {**CARBON_ROLE_TYPES, **json.loads(os.environ.get("CARBON_ROLE_TYPES", "{}"))}
-        planned = []
-        for p in cb_new:
-            role = (p.access.get("CARBON") or {}).get("role")
-            want = role_types.get(role or "")
-            if not role:
-                print(f"  skip     carbon {p.code}: no Carbon role on the User form")
-            elif want not in types:
-                print(f"  skip     carbon {p.code}: Carbon has no employee type {want!r} for role {role}"
-                      " (Carbon CE has only Admin; other types need Enterprise)")
-            else:
-                print(f"  carbon invite {p.code} ({p.email}) as {want}")
-                planned.append((p, types[want]))
-        cb_new = planned
-    else:
-        cb_new = []
+    om_people = [p for p in people if p.team in OPENMES_TEAMS and p.enabled and p.email]
+    om = None
+    om_new = []
+    if om_people and os.environ.get("OPENMES_URL"):
+        om = OpenMes()
+        known = om.users()
+        roles = {**OPENMES_ROLES, **json.loads(os.environ.get("OPENMES_ROLES", "{}"))}
+        for p in om_people:
+            if p.code in known:
+                continue
+            role = (p.access.get("OPENMES") or {}).get("role")
+            if not role or role not in roles:
+                print(f"  skip     openmes {p.code}: no OpenMES role on the User form")
+                continue
+            print(f"  openmes create {p.code} as {roles[role]}")
+            om_new.append((p, roles[role]))
+    cerp, cerp_new, cerp_update = None, [], []
+    if os.environ.get("CERP_URL") and any(p.team in CERP_TEAMS or "CERP" in p.access for p in people):
+        cerp = Cerp()
+        cerp_new, cerp_update, cerp_skipped = plan_cerp(people, cerp.users(),
+                                                        {**CERP_ROLES, **json.loads(os.environ.get("CERP_ROLES", "{}"))})
+        for p, role in cerp_new:
+            print(f"  cerp create {p.code} as {role}")
+        for _, code, changes in cerp_update:
+            print(f"  cerp update {code}: {', '.join(f'{k}={v}' for k, v in changes.items())}")
+        for code, why in cerp_skipped:
+            print(f"  skip     cerp {code}: {why}")
     if dry_run:
         print("dry run: nothing changed")
         return 0
@@ -464,10 +535,29 @@ def run(dry_run: bool, password_file: str) -> int:
         attempt(f"leave {name} {team}", kc.set_group, name, groups[team], False)
     for p in ob_new:
         attempt(f"openboxes create {p.code}", ob.create, p)
-    if cb_new:
-        _, loc = cb.defaults()
-        for p, etype in cb_new:
-            attempt(f"carbon invite {p.code}", cb.invite, p, etype, loc)
+    for p, role in om_new:
+        attempt(f"openmes create {p.code}", om.create, p, role)
+    for p, role in cerp_new:
+        attempt(f"cerp create {p.code}", cerp.create, p, role)
+    for acct_id, code, changes in cerp_update:
+        attempt(f"cerp update {code}", cerp.update, acct_id, changes)
+    if om is not None:
+        # Lines: the person's OPENMES scope rows (ERPNext warehouses) through OPENMES_LINES ("warehouse=line code;…"),
+        # else every active line. Without a line, OpenMES shows an operator nothing to work on.
+        line_map = dict(x.split("=", 1) for x in os.environ.get("OPENMES_LINES", "").split(";") if "=" in x)
+        all_lines = om.lines()
+        by_code = {l["code"]: l["id"] for l in all_lines}
+        accounts = om.users()
+        for p in om_people:
+            acct = accounts.get(p.code)
+            if not acct:
+                continue
+            scopes = (p.access.get("OPENMES") or {}).get("scopes") or []
+            wanted = [by_code[line_map[w].strip()] for w in scopes if line_map.get(w, "").strip() in by_code] if scopes else list(by_code.values())
+            got = []
+            attempt(f"openmes lines {p.code}", lambda: got.extend(om.join_lines(acct["id"], wanted)))
+            if got:
+                print(f"  openmes {p.code} joined line(s) {', '.join(map(str, got))}")
     if ob is not None:
         # Roles and locations follow the User form's app access rows for OPENBOXES.
         accounts, locations = ob.users(), ob.locations()

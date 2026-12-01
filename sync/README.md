@@ -22,16 +22,23 @@ This job makes Keycloak follow ERPNext and makes sure the apps that need their o
   creates it inactive). Accounts are not switched off when someone leaves the team: Keycloak already
   refuses them. Roles and locations inside OpenBoxes are still set by hand.
 - Errors for one person do not stop the others; the exit code is 1 if anything failed.
-- Carbon: people of a team that uses Carbon are invited through Carbon's own invite form (Carbon CE
-  has no API: API keys are Enterprise). The sync signs in as its Carbon admin (`CARBON_ADMIN_EMAIL`):
-  a magic link minted and verified with the stack's service-role key (`CARBON_SERVICE_ROLE_KEY`),
-  turned into a Carbon session by Carbon's `/callback`; who already exists is read (only) through the
-  REST API with the same key. The employee type follows the person's Carbon role on the User form
-  (`CARBON_ROLE_TYPES`, default operator → พนักงานผลิต, supervisor → หัวหน้างานผลิต, admin → Admin).
-  **Carbon CE has one employee type, Admin**; the others come with Enterprise (PERMISSIONS), which the
-  plan now buys. A person with no Carbon role, or whose type does not exist yet, is reported and not
-  invited, so nobody becomes Admin by accident. Tested: K1003 invited, then signed in through
-  Keycloak; dry runs for no role / operator / admin give skip / skip (no type) / invite as Admin.
+- OpenMES (production; replaced Carbon on 2026-11-30): people of ทีมผลิต / ผู้ดูแลระบบ get an OpenMES
+  account through its admin API (`POST /api/v1/users`), signed in as its local admin (`OPENMES_ADMIN_USERNAME`,
+  `OPENMES_ADMIN_PASSWORD`; password sign-in is allowed only for `KG_LOCAL_LOGIN_USERS`). Username = employee
+  code (OpenMES matches the Keycloak sign-in on it), a random password nobody knows, role from the person's
+  OPENMES row on the User form (`OPENMES_ROLES`, default operator → Operator, supervisor → Supervisor,
+  admin → Admin). No OPENMES role → reported, not created. OpenMES names take letters, digits and spaces only
+  (no Thai vowel / tone marks): a Thai name it refuses is replaced by the employee code.
+
+- ConstructionERP (construction, 2026-12-01; the copy in `poc/cerp`): people of ทีมก่อสร้าง / ผู้ดูแลระบบ with a
+  CERP row on the User form get an account through its admin API (`POST /api/v1/users/`), signed in as its sync
+  account (`CERP_URL`, `CERP_SYNC_CODE` default KGSYNC, `CERP_SYNC_PASSWORD`; password sign-in allowed for it by
+  ConstructionERP's `KGARDEN_LOCAL_LOGIN`). Employee code (upper case there) = how ConstructionERP matches the
+  Keycloak sign-in; random password nobody knows; role `CERP_ROLES` (superadmin/admin → admin,
+  project_manager/approver → manager, accountant/purchaser → editor, viewer → viewer). The role follows the
+  User form; an account whose person left those teams, lost the CERP row or was disabled is switched off
+  (accounts with no person in ERPNext, such as KGSYNC, are left alone). Projects come at sign-in from the
+  Keycloak claims. Tested: K1004 created as editor, a second run changes nothing.
 
 ## In-app permissions (role + scope)
 
@@ -57,8 +64,8 @@ export ERPNEXT_URL=http://erp.localhost:8000 ERPNEXT_API_KEY=... ERPNEXT_API_SEC
 export KEYCLOAK_URL=http://localhost:8020 KEYCLOAK_REALM=kgarden KEYCLOAK_CLIENT_ID=kg-access-sync KEYCLOAK_CLIENT_SECRET=...
 export OPENBOXES_URL=http://localhost:8022 OPENBOXES_USERNAME=... OPENBOXES_PASSWORD=...   # optional
 export OPENBOXES_LOCATIONS='{"คลังวัตถุดิบ - KG": "Main Warehouse"}'
-export CARBON_URL=http://erp.carbon.localhost:8086 CARBON_API_URL=http://api.carbon.localhost:8086 \
-       CARBON_ADMIN_EMAIL=... CARBON_SERVICE_ROLE_KEY=...   # optional
+export OPENMES_URL=http://localhost:8026 OPENMES_ADMIN_USERNAME=admin OPENMES_ADMIN_PASSWORD=...   # optional
+export CERP_URL=http://localhost:8027 CERP_SYNC_CODE=KGSYNC CERP_SYNC_PASSWORD=...   # optional
 python3 sync/access_sync.py --dry-run
 python3 sync/access_sync.py --password-file ~/secure/new-passwords.tsv
 python3 -m unittest discover -s sync      # plan logic

@@ -14,7 +14,7 @@ images over SSH, Docker context `colima`, databases in the central `kgf-postgres
 
 The MES (`mes`, `floor`, database `kgarden_mes`) and the Go bridges (`wms-bridge`, `cerp-bridge`) were
 retired on 2026-11-27; a final `kgarden_mes` dump is in `~/server/backups/kgarden/kgarden_mes-final-*.dump`.
-New bridges come with the platform plan (OpenBoxes, Carbon, Keycloak).
+New bridges come with the platform plan (OpenBoxes, OpenMES, Keycloak).
 
 Nothing listens beyond 127.0.0.1 (8010 is for checks on the server). The public names come
 from K Garden's own Cloudflare Tunnel `kgarden`, run by the `tunnel` service once `CF_TUNNEL_TOKEN`

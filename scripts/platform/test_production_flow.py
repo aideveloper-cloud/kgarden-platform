@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Production end to end: ERPNext Work Order -> OpenMES (ServerKG) -> floor run -> OpenBoxes -> ERPNext Manufacture,
+through services/openmes-bridge and services/openboxes-bridge. Uses ~/.config/kgarden/test.env + bridge.env.
+Leaves test data: Work Orders described "openmes-bridge (test" (restore_local.py removes them) and stock in the
+post line's depot."""
+import datetime as dt
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+import urllib.parse
+
+from common import ERP, OM, Results, browser, call, load_env
+
+load_env("test.env", "bridge.env")
+REPO = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "services" / "openmes-bridge"))
+import openmes_bridge as mb   # noqa: E402
+
+R = Results("Production flow")
+DEPOT, WAREHOUSE = "โกดังเดชา / ผลิตเสา+ประตู", "โกดังเดชา / ผลิตเสา+ประตู - KG"
+RUN = time.strftime("%m%d%H%M%S")
+ERP_H = {"Authorization": f"token {os.environ['ERPNEXT_API_KEY']}:{os.environ['ERPNEXT_API_SECRET']}", "Accept": "application/json"}
+
+
+def erp(method, path, body=None):
+    st, _, raw = call(browser(), ERP + path, headers=ERP_H, method=method, json_body=body)
+    return st, json.loads(raw) if raw.startswith("{") else raw
+
+
+def bridge(cmd):
+    out = subprocess.run([sys.executable, str(REPO / "services/openmes-bridge/openmes_bridge.py"), cmd],
+                         capture_output=True, text=True, env=os.environ, timeout=300)
+    return out.stdout + out.stderr
+
+
+def mirror():
+    out = subprocess.run([str(REPO / "services/openboxes-bridge/target/release/openboxes-bridge"), "stock"],
+                         capture_output=True, text=True, env=os.environ, timeout=300)
+    return out.stdout + out.stderr
+
+
+def work_order(qty):
+    st, r = erp("POST", "/api/resource/Work%20Order", {
+        "production_item": "FG-POST", "bom_no": "BOM-FG-POST-001", "qty": qty, "company": os.environ["ERPNEXT_COMPANY"],
+        "fg_warehouse": WAREHOUSE, "planned_start_date": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "description": f"ทดสอบ openmes-bridge (test {RUN}, delete with restore_local.py)", "docstatus": 1})
+    if st != 200:
+        sys.exit(f"Work Order not created: {st} {str(r)[:300]}")
+    return r["data"]["name"]
+
+
+def floor(order_no, target, good, scrap):
+    """The operator's tablet: accept, one batch, complete its steps, report scrap (admin token stands in)."""
+    for _ in range(10):   # OpenMES throttles sign-ins per address (shared with the other tests): wait it out
+        st, _, raw = call(browser(), OM + "/api/auth/login", headers={"Accept": "application/json"},
+                          json_body={"username": "admin", "password": os.environ["OPENMES_ADMIN_PASSWORD"]})
+        if st != 429:
+            break
+        time.sleep(10)
+    tok = json.loads(raw)["data"]["token"]
+    h = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+    k = {"X-Api-Key": os.environ["OPENMES_API_KEY"], "Accept": "application/json"}
+    j = lambda m, p, b=None, hh=h: json.loads(call(browser(), OM + p, headers=hh, method=m, json_body=b)[2] or "null")
+    wo = j("GET", f"/api/v1/erp/work-orders/{urllib.parse.quote(order_no, safe='')}?by=order_no", hh=k)["data"]
+    wid = wo["id"]
+    if wo["status"] == "PENDING":
+        j("POST", f"/api/v1/work-orders/{wid}/accept", {})
+    batch = j("POST", f"/api/v1/work-orders/{wid}/batches", {"target_qty": target})["data"]
+    steps = batch.get("steps") or j("GET", f"/api/v1/batches/{batch['id']}")["data"]["steps"]
+    for s in steps:
+        j("POST", f"/api/v1/batch-steps/{s['id']}/start", {})
+        j("POST", f"/api/v1/batch-steps/{s['id']}/complete", {"produced_qty": good})
+    if scrap:
+        reasons = j("GET", "/api/v1/scrap-reasons")
+        reasons = reasons.get("data", reasons)
+        j("POST", f"/api/v1/work-orders/{wid}/scrap-entries", {"quantity": scrap, "scrap_reason_id": reasons[0]["id"], "batch_step_id": steps[-1]["id"]})
+
+
+def on_hand(ob):
+    st, d = ob.call("GET", "/api/generic/productAvailability?max=2000")
+    dep = ob.depot_id(DEPOT)
+    return {c: sum(r["quantityOnHand"] for r in d["data"] if r["product"]["id"] == ob.product_id(c) and r["location"]["id"] == dep)
+            for c in ("RM-PIPE", "RM-PLATE", "FG-POST")}
+
+
+ob = mb.OpenBoxes()
+out = bridge("masterdata")
+R.check("masterdata: items + BOMs to OpenMES without errors", "BOMs:" in out and " 0 errors" in out.split("BOMs:")[1][:40], out[-300:])
+
+# 1. a Work Order of 4 posts, enough material for one batch of 4
+wo = work_order(4)
+out = bridge("orders")
+R.check(f"orders: {wo} reached OpenMES", "errors" in out and " 0 errors" in out.split("work orders:")[1][:80], out[-300:])
+ob.change(ob.depot_id(DEPOT), "RECEIPT", f"test-opening-{RUN}", [{"productId": ob.product_id("RM-PIPE"), "quantity": 8},
+                                                               {"productId": ob.product_id("RM-PLATE"), "quantity": 4}], mb.iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)))
+before = on_hand(ob)
+floor(wo, 4, 3, 1)
+out = bridge("results")
+after = on_hand(ob)
+R.check("results: OpenBoxes -8 pipes, -4 plates, +3 posts", (before["RM-PIPE"] - after["RM-PIPE"], before["RM-PLATE"] - after["RM-PLATE"],
+        after["FG-POST"] - before["FG-POST"]) == (8, 4, 3), f"{before} -> {after}")
+bridge("results")
+real_state = os.environ["OPENMES_BRIDGE_STATE"]
+lost = pathlib.Path(real_state).with_suffix(".test-lost.json")
+os.environ["OPENMES_BRIDGE_STATE"] = str(lost)   # a run that lost its state
+bridge("results")
+os.environ["OPENMES_BRIDGE_STATE"] = real_state
+lost.unlink(missing_ok=True)
+R.check("a second run and a run without state post nothing again", on_hand(ob) == after, on_hand(ob))
+
+# 2. ERPNext: one Manufacture, goods valued from the materials
+out = mirror()
+ref = f"openmes-{wo}-p3"
+st, r = erp("GET", "/api/resource/Stock%20Entry?" + urllib.parse.urlencode({
+    "filters": json.dumps([["remarks", "like", f"%{ref}"]]), "fields": json.dumps(["name", "stock_entry_type", "docstatus"])}))
+rows = r.get("data", []) if isinstance(r, dict) else []
+R.check("ERPNext: exactly one submitted Manufacture for the result", len(rows) == 1 and rows[0]["stock_entry_type"] == "Manufacture" and rows[0]["docstatus"] == 1, rows)
+if rows:
+    st, se = erp("GET", f"/api/resource/Stock%20Entry/{rows[0]['name']}")
+    items = se["data"]["items"]
+    fg = [i for i in items if i.get("is_finished_item")]
+    raw_cost = sum(i["amount"] for i in items if not i.get("is_finished_item"))
+    R.check("the 3 posts carry all material cost", fg and fg[0]["qty"] == 3 and abs(fg[0]["amount"] - raw_cost) < 0.01,
+            f"{[(i['item_code'], i['qty'], i['amount']) for i in items]}")
+mirror()
+st, r = erp("GET", "/api/resource/Stock%20Entry?" + urllib.parse.urlencode({"filters": json.dumps([["remarks", "like", f"%{ref}%"]])}))
+R.check("mirroring again adds nothing", len(r.get("data", [])) == len(rows), r)
+
+# 3. shortage: a second order uses more than is on hand -> refused, nothing half-posted, retried later
+wo2 = work_order(50)
+bridge("orders")
+short_before = on_hand(ob)
+floor(wo2, 50, 50, 0)
+out = bridge("results")
+R.check("not enough material: OpenBoxes refuses, nothing posted, the order waits", on_hand(ob) == short_before and "not settled" in out, out[-300:])
+R.done()

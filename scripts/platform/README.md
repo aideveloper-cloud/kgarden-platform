@@ -1,0 +1,45 @@
+# K Garden platform tests (dev Mac + ServerKG)
+
+End-to-end checks of the platform as the people use it: one sign-in (Keycloak), the ERPNext home page, the team
+gate, OpenBoxes (warehouse), OpenMES (production, on ServerKG) and the production stock flow through both bridges.
+Rebuilt on 2026-12-01 here in the repository (the first versions lived in a temporary folder and were lost).
+
+| Script | Checks |
+|---|---|
+| `test_openboxes_login.py` | OpenBoxes → Keycloak (state, nonce), sign-in + new session, sign-out ends Keycloak, refusals (unverified email, no account), password / `/api/login` only for the allow-list, no sign-up |
+| `test_home_and_gate.py` | team gate per app, home page tiles per person, single sign-on into OpenBoxes and OpenMES, home sign-out, ERPNext desk rules, a refused person switching code (Thai refusal page) |
+| `test_openmes_login.py` | OpenMES → Keycloak (state, nonce, no second password), Thai refusal without an account, line assignment by the access sync → work order queue, sign-in from a tab left on an admin page lands on the operator screen, Thai UI, sign-out, gate, password / PIN off |
+| `test_production_flow.py` | ERPNext Work Order → OpenMES → batch (good + scrap) → OpenBoxes (−materials, +goods) → one ERPNext Manufacture at material cost; no double posts (also without state); material shortage refused and waits |
+| `test_document_numbers.py` | OpenMES running numbers: Work Order made without a number → MO-YYYY-##### (next one +1), a typed number kept, batch BT- with the next LOT-, opt-out batch without LOT, scrap SC-, issue IS-; test orders cancelled |
+| `test_cerp_login.py` | ConstructionERP copy (http://localhost:8027): K Garden sign-in by employee code (K1004 → editor), state + nonce, code replay refused, no second password prompt, sign-out ends Keycloak, production team refused, password sign-in only for the sync account |
+| `test_site_issue_flow.py` | Construction: OpenBoxes outbound movement depot → site → one ERPNext Material Issue on the site's Project at cost → one INBOUND in ConstructionERP site stock; nothing twice |
+| `test_purchase_receipt_flow.py` | Purchasing: priced ERPNext PO → `openboxes-bridge orders` → inbound waiting in OpenBoxes (no second one) → warehouse receives 4 of 5 → one Purchase Receipt against the PO at the PO price → PO 80% received, item has a cost; nothing twice |
+| `run_all.sh` | all of them, spaced for OpenMES' sign-in throttle |
+| `setup_local.py` / `restore_local.py` | prepare / clean the local ERPNext (test people, Social Login Key, app addresses; bridge Stock Entries and test Work Orders) |
+
+## What must be running
+
+* dev Mac: Colima `default` with `erpnext-postgres`, `kg-obtest-keycloak-1` (http://kc.localhost:8020),
+  `kg-obtest-openboxes-1` + db (http://localhost:8022/openboxes); bench Redis (`redis-server config/redis_cache.conf`,
+  `redis_queue.conf`) and `bench serve --port 8000` in `~/frappe-bench`.
+* ServerKG: OpenMES in `~/server/apps/kgarden-openmes`.
+* tunnels from the Mac: `ssh -N -L 8026:127.0.0.1:8026 server@192.168.1.10` (OpenMES) and
+  `ssh -N -R 127.0.0.1:8025:127.0.0.1:8020 server@192.168.1.10` (OpenMES' backend → the Mac's Keycloak).
+* `services/openboxes-bridge`: `cargo build --release`.
+
+## Secrets (never in this repository)
+
+`~/.config/kgarden/` (mode 700; files 600):
+* `test.env`: `KC_ADMIN_PW` (test Keycloak admin), `T_PW` (t0001 / t0003 / t0005), `OB_ADMIN_PW` (OpenBoxes admin),
+  `KC_TEST_USER_PASSWORD` (t0002), `OPENMES_ADMIN_PASSWORD` (OpenMES admin on ServerKG); optional `KC_ERPNEXT_SECRET`.
+* `sync.env`: the access sync's ERPNext key (kg.sync@example.com) and ConstructionERP's sync account (`CERP_URL`, `CERP_SYNC_CODE`, `CERP_SYNC_PASSWORD`); `test.env` also holds `KC_CERP_TEST_PASSWORD` (k1004).
+* `bridge.env`: the settings of both bridges (`ERPNEXT_*` for the user kg.bridge@kgarden.test, `OPENBOXES_*` for the
+  account erpnext.bridge, `BRIDGE_WAREHOUSES`, `OPENMES_URL` / `OPENMES_API_KEY` (an `omk_` ERP key), `OPENMES_LINES`,
+  state files under `~/.local/state/kgarden/`).
+Scripts read them with `common.load_env` and never print them.
+
+```bash
+cd ~/frappe-bench/sites && ../env/bin/python -I ~/Desktop/kgarden-platform/scripts/platform/setup_local.py
+~/Desktop/kgarden-platform/scripts/platform/run_all.sh
+cd ~/frappe-bench/sites && ../env/bin/python -I ~/Desktop/kgarden-platform/scripts/platform/restore_local.py   # when done
+```

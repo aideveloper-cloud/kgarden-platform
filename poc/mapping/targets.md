@@ -14,15 +14,11 @@
 - Bulk import (Excel/CSV, admin UI): products, categories, locations, bin locations, inventory
   (productCode, lot, expiry, bin, quantity), product packages, suppliers, users.
 
-## Carbon (production)
-- `item`: readableId, name, description, type (Part, Material, Tool, Service, Consumable,
-  Fixture), replenishmentSystem (Buy, Make, Buy and Make), itemTrackingType (Inventory,
-  Non-Inventory, Serial, Batch), unitOfMeasureCode, active; `itemCost` (unitCost, costingMethod).
-- `location`, `storageUnit` (bins), `workCenter`, `process`.
-- `job` (work order): jobId, itemId, quantity, quantityComplete, scrapQuantity, status (Draft,
-  Ready, In Progress, Paused, Completed, Cancelled, ...), dueDate, locationId;
-  `jobOperation` (process, workCenter, times, quantities, status); `jobMaterial` (itemId,
-  quantity, quantityIssued, unitOfMeasureCode).
-- Shop floor results: `productionEvent` (Setup / Labor / Machine; start, end, employee,
-  workCenter) and `productionQuantity` (Production / Scrap / Rework, quantity, scrap reason).
-- Carbon also keeps its own stock (`itemLedger`, **numeric** quantities).
+## OpenMES (production; replaced Carbon on 2026-11-30)
+- Products (made) with a process template (routing: steps on lines / workstations) and a recipe (BOM: material,
+  quantity per unit); materials (bought, category RAW / SEMI) in units such as pcs, kg, l (decimals).
+- Work order: order_no, product, planned / produced qty, line, status (PENDING → ACCEPTED → IN_PROGRESS → DONE …),
+  due date, extra_data. Batches (production runs) with steps the operator starts and completes; scrap entries
+  with a reason; material consumption per order.
+- ERP API (`/api/v1/erp/*`, scoped keys): import products, materials, recipes, routings, work orders; read
+  orders with consumption, scrap and costs; webhooks.

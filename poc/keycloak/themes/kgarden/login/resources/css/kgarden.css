@@ -1,0 +1,53 @@
+/* K Garden & Fence: KGF logo, light background, KGF orange (#f5a623) on near-black (#1f1f1f). */
+.login-pf body {
+  background: #f6f5f2 none !important;
+}
+#kc-header-wrapper {
+  font-size: 0 !important;            /* the realm name "K Garden" is replaced by the logo */
+  height: 130px;
+  margin: 24px auto 8px;
+  background: url("../img/kgf-logo.png") center / contain no-repeat;
+  padding: 0 !important;
+}
+.card-pf {
+  background: #ffffff !important;
+  color: #1f1f1f !important;
+  border-top: 4px solid #f5a623 !important;
+  border-radius: 12px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08) !important;
+}
+.card-pf h1, #kc-page-title, .card-pf label, .card-pf .control-label, #kc-info-wrapper, #kc-registration {
+  color: #1f1f1f !important;
+}
+.card-pf .form-control, .card-pf input[type="text"], .card-pf input[type="password"] {
+  background: #ffffff !important;
+  color: #1f1f1f !important;
+  border: 1px solid #d4d0c8 !important;
+  border-radius: 8px;
+}
+.card-pf .form-control:focus {
+  border-color: #f5a623 !important;
+  box-shadow: 0 0 0 3px rgba(245, 166, 35, 0.25) !important;
+}
+.card-pf .pf-c-button, .card-pf .btn-primary, #kc-login {
+  background: #f5a623 !important;
+  border-color: #f5a623 !important;
+  color: #1f1f1f !important;
+  font-weight: 700;
+  border-radius: 8px;
+}
+.card-pf .pf-c-button:hover, .card-pf .btn-primary:hover, #kc-login:hover {
+  background: #e0921a !important;
+  border-color: #e0921a !important;
+}
+.card-pf a { color: #b46d00 !important; }
+.card-pf .pf-c-button.pf-m-control, .card-pf .pf-c-input-group button {
+  background: #ffffff !important; border: 1px solid #d4d0c8 !important; color: #555 !important;
+}
+.card-pf .alert-error, .card-pf .pf-c-alert.pf-m-danger { color: #1f1f1f !important; }
+/* phones: keep a margin round the card instead of running edge to edge */
+@media (max-width: 767px) {
+  .login-pf-page { padding: 0 16px; }
+  .card-pf { margin: 0 auto 24px !important; max-width: 480px; }
+  #kc-header-wrapper { height: 96px; margin-top: 16px; }
+}

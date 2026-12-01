@@ -75,7 +75,7 @@ class Attributes(unittest.TestCase):
             "kg_constructionerp_scope_refs": ['{"PROJ-1": "uuid-1"}']})
 
     def test_no_role_yet_sends_no_role(self):
-        p = Person("k1", "", "", "", True, "ทีมผลิต", {"CARBON": {"role": None, "scopes": []}})
+        p = Person("k1", "", "", "", True, "ทีมผลิต", {"OPENMES": {"role": None, "scopes": []}})
         self.assertEqual(kc_attributes(p), {"kg_superadmin": ["false"]})
 
     def test_diff_keeps_other_attributes_and_drops_stale_kg_ones(self):
@@ -87,3 +87,31 @@ class Attributes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanCerpTest(__import__("unittest").TestCase):
+    def person(self, code, team="ทีมก่อสร้าง", role="purchaser", enabled=True):
+        from access_sync import Person
+        return Person(code, f"{code}@example.com", "ก", "ข", enabled, team, {"CERP": {"role": role}} if role else {})
+
+    def test_new_construction_person_gets_an_account_with_the_mapped_role(self):
+        from access_sync import CERP_ROLES, plan_cerp
+        create, update, skipped = plan_cerp([self.person("k1004")], {}, CERP_ROLES)
+        self.assertEqual([(p.code, r) for p, r in create], [("k1004", "editor")])
+        self.assertEqual((update, skipped), ([], []))
+
+    def test_role_change_and_leaving_switch_the_account(self):
+        from access_sync import CERP_ROLES, plan_cerp
+        accounts = {"k1": {"id": "a1", "role": "editor", "is_active": True},
+                    "k2": {"id": "a2", "role": "editor", "is_active": True},
+                    "k3": {"id": "a3", "role": "viewer", "is_active": False}}
+        people = [self.person("k1", role="project_manager"), self.person("k2", team="ทีมคลัง"), self.person("k3", role="viewer")]
+        _, update, _ = plan_cerp(people, accounts, CERP_ROLES)
+        self.assertEqual(update, [("a1", "k1", {"role": "manager"}), ("a2", "k2", {"is_active": False}),
+                                  ("a3", "k3", {"is_active": True})])
+
+    def test_no_role_is_reported_and_unknown_accounts_are_left_alone(self):
+        from access_sync import CERP_ROLES, plan_cerp
+        create, update, skipped = plan_cerp([self.person("k5", role=None)], {"kgsync": {"id": "s", "role": "admin", "is_active": True}}, CERP_ROLES)
+        self.assertEqual((create, update), ([], []))
+        self.assertEqual(skipped, [("k5", "no ConstructionERP role on the User form")])

@@ -10,7 +10,7 @@ services/openboxes-bridge/  Rust: ERPNext items -> OpenBoxes, OpenBoxes stock ->
 
 **Retired 2026-11-27:** the Go MES (`services/mes`), the floor tablet UI (`apps/floor`) and the Go
 bridges (`services/wms-bridge`, `services/cerp-bridge`) with their tests. The platform plan moves to
-OpenBoxes (warehouse), Carbon (production) and Keycloak (sign-in), with new bridges in Rust and
+OpenBoxes (warehouse), OpenMES (production) and Keycloak (sign-in), with new bridges in Rust and
 Python. The old code is in this repository's history (last commit with it: `0a2c8dc`); use it as the
 reference behaviour when porting the ConstructionERP bridge.
 

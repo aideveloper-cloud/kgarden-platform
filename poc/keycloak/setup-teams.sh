@@ -11,20 +11,26 @@ cd "$(dirname "$0")"
 export PATH=/opt/homebrew/bin:$PATH DOCKER_CONTEXT=${DOCKER_CONTEXT:-colima}
 set -a; . ./.env; set +a
 R=kgarden
-kc() { docker exec -i kgarden-poc-keycloak-1 /opt/keycloak/bin/kcadm.sh "$@"; }
+kc() { docker exec -i "${KC_CONTAINER:-kgarden-poc-keycloak-1}" /opt/keycloak/bin/kcadm.sh "$@"; }  # KC_CONTAINER: another Keycloak (dev Mac test stack)
 kc config credentials --server http://localhost:8080 --realm master --user "$KEYCLOAK_ADMIN" --password "$KEYCLOAK_ADMIN_PASSWORD" >/dev/null
 
-# client -> display name (clients without a redirect yet are placeholders for OpenBoxes / Carbon)
-CLIENTS="erpnext constructionerp openboxes carbon"
+# the K Garden apps that sign in through Keycloak
+CLIENTS="erpnext constructionerp openboxes openmes"
 # team group -> its apps (confirmed by the business 2026-11-27).
-TEAMS="ทีมบัญชี:erpnext ทีมก่อสร้าง:constructionerp ทีมคลัง:openboxes ทีมผลิต:carbon ผู้ดูแลระบบ:erpnext,constructionerp,openboxes,carbon"
+# Every team also gets erpnext: ERPNext hosts the K Garden home page (/kgarden-apps), the one place everyone
+# signs in and sees the apps their user may open. The ERPNext desk itself still needs the KG App: ERPNEXT role
+# from the User form (a person without it is a Website User: home page only).
+TEAMS="ทีมบัญชี:erpnext ทีมก่อสร้าง:constructionerp,erpnext ทีมคลัง:openboxes,erpnext ทีมผลิต:openmes,erpnext ผู้ดูแลระบบ:erpnext,constructionerp,openboxes,openmes"
 
 # The person's role and scope in this app, as the kg_* claims ConstructionERP already reads from ERPNext:
 # kg_app, kg_access, kg_role, kg_scopes, kg_scope_doctype, kg_scope_refs, kg_superadmin, kg_employee_code.
 # sync/access_sync.py writes the kg_<client>_* attributes from ERPNext's User form.
-app_code() { case $1 in erpnext) echo ERPNEXT;; constructionerp) echo CERP;; openboxes) echo OPENBOXES;; carbon) echo CARBON;; esac; }
+app_code() { case $1 in erpnext) echo ERPNEXT;; constructionerp) echo CERP;; openboxes) echo OPENBOXES;; openmes) echo OPENMES;; esac; }
 mapper() { # client-uuid name protocolMapper config-json
-	kc get "clients/$1/protocol-mappers/models" -r $R --fields name --format csv --noquotes | grep -qx "$2" && return
+	# read the names first: `kc get | grep -q` under pipefail fails when grep quits early (SIGPIPE) and the
+	# mapper is then created twice ("Protocol mapper exists with same name")
+	local names; names=$(kc get "clients/$1/protocol-mappers/models" -r $R --fields name --format csv --noquotes)
+	grep -qx "$2" <<<"$names" && return
 	kc create "clients/$1/protocol-mappers/models" -r $R -s name="$2" -s protocol=openid-connect \
 		-s protocolMapper="$3" -s "config=$4" >/dev/null
 }
@@ -82,8 +88,16 @@ for c in $CLIENTS; do
 		kc create "authentication/executions/$(exec_id "$f" conditional-user-role)/config" -r $R -s alias="$f-not-$c" \
 			-s "config={\"condUserRole\":\"$c.access\",\"negate\":\"true\"}" >/dev/null
 		kc create "authentication/executions/$(exec_id "$f" deny-access-authenticator)/config" -r $R -s alias="$f-deny" \
-			-s 'config={"denyErrorMessage":"รหัสพนักงานนี้ไม่มีสิทธิ์เข้าระบบนี้"}' >/dev/null
+			-s 'config={"denyErrorMessage":"รหัสพนักงานนี้ไม่มีสิทธิ์เข้าระบบนี้ ถ้าต้องการใช้รหัสพนักงานอื่น ให้ออกจากระบบที่หน้าแรก K Garden แล้วเข้าสู่ระบบใหม่"}' >/dev/null
 	fi
+	# the refusal says how to switch person: Keycloak keeps the refused person's session, so the same browser
+	# is refused again until that person signs out (also updates flows made before this text)
+	deny_cfg=$(kc get "authentication/flows/$f/executions" -r $R --format json | python3 -c '
+import json,sys
+for e in json.load(sys.stdin):
+    if e.get("providerId")=="deny-access-authenticator": print(e.get("authenticationConfig","")); break')
+	[[ -n $deny_cfg ]] && kc update "authentication/config/$deny_cfg" -r $R -s alias="$f-deny" \
+		-s 'config={"denyErrorMessage":"รหัสพนักงานนี้ไม่มีสิทธิ์เข้าระบบนี้ ถ้าต้องการใช้รหัสพนักงานอื่น ให้ออกจากระบบที่หน้าแรก K Garden แล้วเข้าสู่ระบบใหม่"}' >/dev/null
 	kc update "clients/$id" -r $R -s "authenticationFlowBindingOverrides={\"browser\":\"$(fid "$f")\"}" >/dev/null
 	claims "$c" "$id"
 	echo "client $c: role access, flow $f, kg_* claims"

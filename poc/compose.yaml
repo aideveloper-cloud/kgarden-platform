@@ -1,4 +1,4 @@
-# Phase 0 test stack on ServerKG: Keycloak and OpenBoxes (Carbon is set up separately, see README).
+# Phase 0 test stack on ServerKG: Keycloak and OpenBoxes (OpenMES runs separately, see poc/openmes).
 # Test only: no real data, nothing published to the internet. Reach it from the LAN with
 #   ssh -N -L 8020:127.0.0.1:8020 -L 8022:127.0.0.1:8022 server@192.168.1.10
 # Secrets in poc/.env (mode 600), see .env.example.
@@ -17,6 +17,7 @@ services:
     networks: [poc, kgf]
     mem_limit: 1g
     command: ["start-dev"]
+    volumes: ["./keycloak/themes/kgarden:/opt/keycloak/themes/kgarden:ro"]   # K Garden sign-in page (logo, colours)
     environment:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://kgf-postgres:5432/kgarden_keycloak
@@ -26,7 +27,7 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
       KC_HTTP_PORT: "8080"
       KC_HEALTH_ENABLED: "true"
-      # Carbon reaches Keycloak through its Caddy (https://kc.carbon.localhost): issuer from X-Forwarded-*
+      # apps behind a proxy or tunnel reach Keycloak by another address: issuer from X-Forwarded-*
       KC_PROXY_HEADERS: xforwarded
       KC_METRICS_ENABLED: "true"
       JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=65
@@ -69,7 +70,7 @@ services:
       DATASOURCE_USERNAME: openboxes
       DATASOURCE_PASSWORD: ${OPENBOXES_DB_PASSWORD:?}
       GRAILS_SERVER_URL: ${OPENBOXES_URL:-http://localhost:8022/openboxes/}
-      JAVA_TOOL_OPTIONS: -Xms512m -Xmx1024m -XX:+UseParallelGC -Djava.awt.headless=true
+      JAVA_TOOL_OPTIONS: -Xms512m -Xmx1024m -XX:+UseParallelGC -Djava.awt.headless=true -Dopenboxes.logo.label=KGF-Warehouse -Dopenboxes.report.logo.url=/openboxes/assets/openboxes_logo_40x40.jpg
       # K Garden patches: /openboxes/auth/login goes to Keycloak. Password sign-in (?local=1, /api/login)
       # only for the usernames in KG_LOCAL_LOGIN_USERS (break-glass admin, the bridge's service account).
       OIDC_ISSUER: ${KEYCLOAK_BROWSER_URL:-http://localhost:8020}/realms/kgarden

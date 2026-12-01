@@ -1,4 +1,4 @@
-# Data mapping: production-pos → OpenBoxes and Carbon (draft, 2026-11-27)
+# Data mapping: production-pos → OpenBoxes and OpenMES (draft 2026-11-27; production target changed from Carbon to OpenMES on 2026-11-30)
 
 Phase 0 deliverable. Source: the production-pos (Laravel) migrations and services, the retired
 wms-bridge, and the ERPNext item master. Target models: [targets.md](targets.md). The warehouse and
@@ -9,9 +9,9 @@ production teams still need to review and accept this before Phase 2.
 1. **ERPNext is the item master.** `products.sku` is already the ERPNext `item_code`, so products,
    units and categories come from ERPNext Items, not from production-pos. production-pos gives only
    what ERPNext does not have: its WMS attributes (domain, base UOM, stock strategy, tracked units).
-2. **OpenBoxes owns stock; Carbon owns production.** Carbon also keeps a stock ledger (`itemLedger`).
-   Items in Carbon are created as **Non-Inventory** (`itemTrackingType`), so Carbon never holds a
-   second stock figure. Finished goods enter OpenBoxes through the bridge.
+2. **OpenBoxes owns stock; OpenMES runs production.** ERPNext keeps items, BOMs and Work Orders and sends them
+   to OpenMES; OpenMES only reports what was made and used, which the bridge posts into OpenBoxes, so stock has
+   one owner.
 3. **OpenBoxes quantities are whole numbers.** Items counted by weight or volume move to their
    smallest unit in OpenBoxes. Bridges convert back for ERPNext.
 
@@ -31,10 +31,10 @@ production teams still need to review and accept this before Phase 2.
 
 ## Master data
 
-| production-pos | → OpenBoxes | → Carbon | Rule |
+| production-pos | → OpenBoxes | → OpenMES | Rule |
 |---|---|---|---|
-| `products` (via ERPNext Item) | `Product`: productCode = item_code, name, category, unitOfMeasure from the table above, active | `item`: readableId = item_code, name, unitOfMeasureCode, **itemTrackingType = Non-Inventory** | Only items with `is_stock_item`. In Carbon, only FG and the RM used in BOMs. |
-| `products.domain` RM / FG | `Category` "วัตถุดิบ" / "สินค้าสำเร็จรูป" (or the ERPNext Item Group) | type Material (RM) / Part (FG); replenishment Buy (RM) / Make (FG) | |
+| `products` (via ERPNext Item) | `Product`: productCode = item_code, name, category, unitOfMeasure from the table above, active | product (made) / material (bought; a made part used in a BOM is both): code = item_code, name, unit | Only items with `is_stock_item`. |
+| `products.domain` RM / FG | `Category` "วัตถุดิบ" / "สินค้าสำเร็จรูป" (or the ERPNext Item Group) | material category RAW (RM) / product (FG); recipe = the ERPNext default BOM | |
 | `products.tracks_physical_units` | `lotControl = true` (one lot per roll or spool, see below) | — | |
 | `products.stock_calc_strategy`, `standard_weight_kg` | not supported: kept as product attributes or tags | — | **Gap**: OpenBoxes has no weight-based stock strategy. |
 | `categories` | `Category` | — | Prefer ERPNext Item Groups. |
@@ -61,7 +61,7 @@ production teams still need to review and accept this before Phase 2.
 | WMS `movement_type` (reference_type) | OpenBoxes transaction | ERPNext (via bridge) |
 |---|---|---|
 | RECEIVE (goods_receiving, warehouse_floor_receive) | Inbound / Receipt | Purchase Receipt or Material Receipt |
-| RECEIVE (production_output) | Receipt of FG, posted by the bridge from Carbon's production quantity | Manufacture (backflush from WIP) |
+| RECEIVE (production_output) | Receipt of FG, posted by the bridge from OpenMES's produced quantity | Manufacture (backflush from WIP) |
 | ISSUE (warehouse_floor_cut) | Transfer out to the WIP location ("cut" from a roll lot) | Material Transfer → WIP |
 | ISSUE (supplier_return) | Return to supplier | Purchase Return |
 | CONSUMPTION (spoolman_consumption_event) | Consumption | Material Issue |
@@ -69,17 +69,17 @@ production teams still need to review and accept this before Phase 2.
 | COUNT (stock_opname) | Cycle count / inventory adjustment | Stock Reconciliation |
 | ADJUSTMENT | (never posted) | — |
 
-## Production (/pos/production → Carbon)
+## Production (/pos/production → OpenMES)
 
-| production-pos | → Carbon | Rule |
+| production-pos | → OpenMES | Rule |
 |---|---|---|
-| Work Orders (read live from ERPNext, not stored) | `job`: jobId = ERPNext WO name, itemId, quantity, dueDate, status Ready; `jobMaterial` from the WO's required items | ERPNext → Carbon: file import in CE, API with Enterprise. |
-| `production_logs` (start/stop, operator, warehouse) | `productionEvent` type Labor: startTime, endTime, employeeId | No history migration. At cutover, no open log may remain (`ended_at IS NULL`). |
-| `production_outputs.good_qty` | `productionQuantity` type Production | The bridge reads it and posts FG to ERPNext (Manufacture) and OpenBoxes (receipt). |
-| `production_outputs.scrap_qty` + `scrap_reason` | `productionQuantity` type Scrap + `scrapReasonId` | Scrap reasons become a Carbon list. |
-| `production_outputs.client_key` | bridge idempotency key | Same rule: one Carbon quantity row = one ERPNext entry. |
-| operators (free text / employee code) | `employee` (Carbon account from the access sync) | |
-| machines / work centers | — | **Gap**: production-pos has none. Carbon needs at least one `workCenter` and `process` per line. |
+| Work Orders (read live from ERPNext, not stored) | work order: order_no = ERPNext Work Order name, product, planned qty, due date, line from the target warehouse | ERPNext → OpenMES through its ERP API (`services/openmes-bridge`). |
+| `production_logs` (start/stop, operator, warehouse) | batch steps started / completed by the operator | No history migration. At cutover, no open log may remain (`ended_at IS NULL`). |
+| `production_outputs.good_qty` | produced quantity of the order's batches | The bridge posts the difference to OpenBoxes (receipt + materials) → ERPNext Manufacture. |
+| `production_outputs.scrap_qty` + `scrap_reason` | scrap entries with a scrap reason | Scrap reasons are an OpenMES list. |
+| `production_outputs.client_key` | bridge reference `openmes-<order>-p<total>` | One reference = one OpenBoxes transaction = one ERPNext entry. |
+| operators (free text / employee code) | OpenMES account, username = employee code (access sync) | |
+| machines / work centers | lines (one per production depot) and workstations | production-pos has none: one line per production depot to start. |
 
 ## People and access
 
@@ -102,9 +102,9 @@ production teams still need to review and accept this before Phase 2.
 
 1. Weight-based stock (`ACTUAL_WEIGHT_BASED`, `SPOOL_WEIGHT_BASED`) and Spoolman have no OpenBoxes
    equivalent. Proposal: grams + one lot per spool, and a bridge from Spoolman to OpenBoxes consumption.
-2. Who posts finished goods into OpenBoxes: the Carbon→ERPNext bridge (proposed) or a person
+2. Who posts finished goods into OpenBoxes: the OpenMES bridge (built 2026-11-30) or a person
    receiving them in OpenBoxes.
-3. Carbon work centers and processes must be defined (none exist today).
+3. OpenMES lines and workstations must be defined (none exist today).
 4. Tablet PIN sign-in.
 5. Retail tables (customers, sales, payables): are they still used in production-pos, and where do
    they go?
