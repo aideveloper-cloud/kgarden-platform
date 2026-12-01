@@ -70,6 +70,12 @@ impl Erp {
         Ok(self.send(req)?["data"].clone())
     }
 
+    /// A whitelisted method (POST /api/method/<path>); returns its "message".
+    pub fn call(&self, method: &str, args: &Value) -> Result<Value> {
+        let req = self.http.post(self.url(&["api", "method", method])).json(args);
+        Ok(self.send(req)?["message"].clone())
+    }
+
     /// Submit a draft that a previous, interrupted run left behind.
     pub fn submit(&self, doctype: &str, name: &str) -> Result<Value> {
         let doc = self.get(doctype, name)?.with_context(|| format!("{doctype} {name} is gone"))?;

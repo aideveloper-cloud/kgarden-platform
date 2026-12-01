@@ -1,0 +1,44 @@
+diff --git a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+index ac4f7e1..678729d 100644
+--- a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
++++ b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+@@ -321,7 +321,11 @@ class AuthController {
+         }
+         if (session.targetUri) {
+             String target = session.targetUri
+-            session.targetUri = null
++            // K Garden: without a warehouse yet, OpenBoxes asks for one first; keep the target so the chooser
++            // sends the person on to it (e.g. the receiving list from the K Garden home page)
++            if (session.warehouse) {
++                session.targetUri = null
++            }
+             redirect(uri: target)
+             return
+         }
+diff --git a/grails-app/controllers/org/pih/warehouse/user/DashboardController.groovy b/grails-app/controllers/org/pih/warehouse/user/DashboardController.groovy
+index 8fb9741..5252d7f 100644
+--- a/grails-app/controllers/org/pih/warehouse/user/DashboardController.groovy
++++ b/grails-app/controllers/org/pih/warehouse/user/DashboardController.groovy
+@@ -222,11 +222,22 @@ class DashboardController {
+             // Save the warehouse selection for "last logged into" information
+             if (user) {
+                 //userInstance.rememberLastLocation = Boolean.valueOf(params.rememberLastLocation)
++                // K Garden: remember the warehouse, so the next K Garden sign-in goes straight to the work
++                user.warehouse = warehouse
++                user.rememberLastLocation = true
+                 user.lastLoginDate = new Date()
+                 user.save(flush: true)
+                 session.user = user
+             }
+ 
++            // K Garden: a page asked for before the warehouse was chosen (session.targetUri) comes first
++            def kgTarget = params.targetUri ?: session.targetUri
++            if (kgTarget && kgTarget.startsWith("/") && !kgTarget.startsWith("//") && !kgTarget.contains("chooseLocation") && !kgTarget.contains("errors")) {
++                session.targetUri = null
++                redirect(uri: kgTarget)
++                return
++            }
++
+             if (userService.hasHighestRole(session?.user, session?.warehouse?.id, RoleType.ROLE_AUTHENTICATED)) {
+                 redirect(controller: 'stockMovement', action: 'list' , params: [direction: 'INBOUND'])
+                 return

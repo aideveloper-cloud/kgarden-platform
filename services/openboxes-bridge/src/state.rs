@@ -15,6 +15,9 @@ pub struct State {
     pub done: BTreeMap<String, Done>,
     /// OpenBoxes transaction id -> last failure. Retried every cycle until it works or turns dead.
     pub failed: BTreeMap<String, Failure>,
+    /// ERPNext Purchase Order + OpenBoxes depot ("PO|depot") -> the inbound stock movement made for it.
+    #[serde(default)]
+    pub orders: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

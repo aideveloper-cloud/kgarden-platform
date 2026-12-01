@@ -1,0 +1,117 @@
+diff --git a/grails-app/controllers/org/pih/warehouse/SecurityInterceptor.groovy b/grails-app/controllers/org/pih/warehouse/SecurityInterceptor.groovy
+index a47c29d..1c64d62 100644
+--- a/grails-app/controllers/org/pih/warehouse/SecurityInterceptor.groovy
++++ b/grails-app/controllers/org/pih/warehouse/SecurityInterceptor.groovy
+@@ -16,10 +16,10 @@ import org.pih.warehouse.core.LocationStatus
+ class SecurityInterceptor {
+ 
+     static ArrayList controllersWithAuthUserNotRequired = ['test', 'errors']
+-    static ArrayList actionsWithAuthUserNotRequired = ['status', 'test', 'login', 'logout', 'handleLogin', 'signup', 'handleSignup', 'json', 'updateAuthUserLocale', 'viewLogo', 'changeLocation', 'menu']
++    static ArrayList actionsWithAuthUserNotRequired = ['status', 'test', 'login', 'logout', 'backchannelLogout', 'handleLogin', 'signup', 'handleSignup', 'json', 'updateAuthUserLocale', 'viewLogo', 'changeLocation', 'menu']
+ 
+     static ArrayList controllersWithLocationNotRequired = ['categoryApi', 'productApi', 'genericApi', 'api']
+-    static ArrayList actionsWithLocationNotRequired = ['status', 'test', 'login', 'logout', 'handleLogin', 'signup', 'handleSignup', 'json', 'updateAuthUserLocale', 'viewLogo', 'chooseLocation', 'menu']
++    static ArrayList actionsWithLocationNotRequired = ['status', 'test', 'login', 'logout', 'backchannelLogout', 'handleLogin', 'signup', 'handleSignup', 'json', 'updateAuthUserLocale', 'viewLogo', 'chooseLocation', 'menu']
+ 
+     def authService
+ 
+diff --git a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+index 678729d..2c880d5 100644
+--- a/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
++++ b/grails-app/controllers/org/pih/warehouse/user/AuthController.groovy
+@@ -233,6 +233,83 @@ class AuthController {
+         return [status: code, json: new groovy.json.JsonSlurper().parseText(text)]
+     }
+ 
++    // Keycloak session id (sid) -> the OpenBoxes session signed in from it (sessions live in this server's memory)
++    static final java.util.concurrent.ConcurrentHashMap<String, javax.servlet.http.HttpSession> KG_KC_SESSIONS =
++            new java.util.concurrent.ConcurrentHashMap<String, javax.servlet.http.HttpSession>()
++
++    private static boolean kgSessionGone(javax.servlet.http.HttpSession s) {
++        try {
++            s.getCreationTime()
++            return false
++        } catch (IllegalStateException ignored) {
++            return true
++        }
++    }
++
++    /**
++     * One sign-out for all of K Garden: Keycloak POSTs a signed logout_token here (server to server) when a
++     * K Garden session ends anywhere (OpenID Connect Back-Channel Logout 1.0). The OpenBoxes session opened
++     * from that Keycloak session is ended, so a shared device is not left signed in as the previous person.
++     */
++    def backchannelLogout() {
++        Map claims = request.method == "POST" && kgOidcEnabled() ? kgVerifiedJwt(params.logout_token as String) : null
++        Map events = (claims?.events instanceof Map) ? (Map) claims.events : [:]
++        if (!claims || !events.containsKey("http://schemas.openid.net/event/backchannel-logout") || claims.nonce || !claims.sid) {
++            log.info "K Garden back-channel logout refused: token not valid"
++            render(status: 400, text: "invalid_request")
++            return
++        }
++        javax.servlet.http.HttpSession s = KG_KC_SESSIONS.remove(claims.sid as String)
++        boolean ended = false
++        if (s && !kgSessionGone(s)) {
++            s.invalidate()
++            ended = true
++        }
++        log.info "K Garden back-channel logout: session ended " + ended
++        response.setHeader("Cache-Control", "no-store")
++        render(status: 200, text: "")
++    }
++
++    // A JWT's claims when its RS256 signature (Keycloak's keys), issuer, audience and age check out; else null.
++    private Map kgVerifiedJwt(String jwt) {
++        try {
++            String[] parts = (jwt ?: "").split("\\.")
++            if (parts.length != 3) {
++                return null
++            }
++            Base64.Decoder d = Base64.getUrlDecoder()
++            Map header = (Map) new groovy.json.JsonSlurper().parseText(new String(d.decode(parts[0]), "UTF-8"))
++            if (header.alg != "RS256") {
++                return null
++            }
++            String base = kgEnv("OIDC_INTERNAL_ISSUER") ?: kgEnv("OIDC_ISSUER")
++            Map jwk = ((kgHttpJson(base + "/protocol/openid-connect/certs", "GET", null, [:]).json?.keys ?: []) as List)
++                    .find { it.kid == header.kid && it.kty == "RSA" } as Map
++            if (!jwk) {
++                return null
++            }
++            java.security.PublicKey key = java.security.KeyFactory.getInstance("RSA").generatePublic(
++                    new java.security.spec.RSAPublicKeySpec(new BigInteger(1, d.decode(jwk.n as String)), new BigInteger(1, d.decode(jwk.e as String))))
++            java.security.Signature sig = java.security.Signature.getInstance("SHA256withRSA")
++            sig.initVerify(key)
++            sig.update((parts[0] + "." + parts[1]).getBytes("US-ASCII"))
++            if (!sig.verify(d.decode(parts[2]))) {
++                return null
++            }
++            Map claims = kgJwtClaims(jwt)
++            List issuers = [kgEnv("OIDC_ISSUER"), kgEnv("OIDC_INTERNAL_ISSUER")].findAll { it }
++            long iat = (claims.iat ?: 0) as long
++            if (!(claims.iss in issuers) || !(kgEnv("OIDC_CLIENT_ID") in [claims.aud].flatten())
++                    || Math.abs(System.currentTimeMillis() / 1000L - iat) > 300) {
++                return null
++            }
++            return claims
++        } catch (Exception e) {
++            log.info "K Garden back-channel logout: token check failed: " + e.class.simpleName
++            return null
++        }
++    }
++
+     private static Map kgJwtClaims(String jwt) {
+         String[] parts = (jwt ?: "").split("\\.")
+         if (parts.length < 2) {
+@@ -313,6 +390,11 @@ class AuthController {
+         kgRotateSession(request)
+         log.info "K Garden sign-in through Keycloak: " + userInstance.username
+         session.kgOidcIdToken = token.json.id_token
++        if (claims.sid) {
++            // which Keycloak session this sign-in came from, for Keycloak's back-channel logout
++            KG_KC_SESSIONS.values().removeIf { kgSessionGone(it) }
++            KG_KC_SESSIONS.put(claims.sid as String, request.getSession(false))
++        }
+         session.timezone = TimeZone.getTimeZone(userInstance.timezone ?: "Asia/Bangkok")
+         session.user = userInstance
+         session.userName = userInstance.username

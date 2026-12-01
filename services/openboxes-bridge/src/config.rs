@@ -24,6 +24,8 @@ pub struct Config {
     pub max_attempts: u32,
     /// OpenBoxes keeps UTC; ERPNext posting dates are local (Thailand: +7, no daylight saving).
     pub tz_offset_hours: i64,
+    /// Purchase Orders dated from this day (YYYY-MM-DD) are sent to OpenBoxes to be received; none without it.
+    pub po_since: Option<String>,
 }
 
 fn env(name: &str) -> Result<String> {
@@ -67,6 +69,7 @@ impl Config {
             stock_since: env("BRIDGE_STOCK_SINCE").ok(),
             max_attempts: env_or("BRIDGE_MAX_ATTEMPTS", "10").parse().context("BRIDGE_MAX_ATTEMPTS")?,
             tz_offset_hours: env_or("BRIDGE_TZ_OFFSET_HOURS", "7").parse().context("BRIDGE_TZ_OFFSET_HOURS")?,
+            po_since: env("BRIDGE_PO_SINCE").ok(),
         })
     }
 }

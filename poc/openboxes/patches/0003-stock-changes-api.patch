@@ -1,0 +1,163 @@
+diff --git a/grails-app/controllers/org/pih/warehouse/api/StockAdjustmentApiController.groovy b/grails-app/controllers/org/pih/warehouse/api/StockAdjustmentApiController.groovy
+index f9d2939..f79739c 100644
+--- a/grails-app/controllers/org/pih/warehouse/api/StockAdjustmentApiController.groovy
++++ b/grails-app/controllers/org/pih/warehouse/api/StockAdjustmentApiController.groovy
+@@ -17,60 +17,117 @@ import org.pih.warehouse.core.Constants
+ import org.pih.warehouse.inventory.AdjustStockCommand
+ import org.pih.warehouse.core.Location
+ import org.pih.warehouse.product.Product
++import grails.validation.ValidationException
++import org.pih.warehouse.inventory.InventoryItem
++import org.pih.warehouse.inventory.Transaction
++import org.pih.warehouse.inventory.TransactionEntry
++import org.pih.warehouse.inventory.TransactionType
+ 
+ @Transactional
+ class StockAdjustmentApiController {
+ 
+     def inventoryService
+-
++    def productAvailabilityService
++
++    /**
++     * K Garden (patch 0003): post stock CHANGES, not counts, for integrations (the OpenMES bridge posts
++     * what production consumed and made). Upstream's array payload is broken in 0.9.9 (it sets a
++     * property AdjustStockCommand does not have) and is replaced by:
++     *
++     *   POST /api/stockAdjustments?location.id=<depot>
++     *   {"transactionType": "CONSUMPTION" | "RECEIPT", "comment": "<caller's unique reference>",
++     *    "transactionDate": "<ISO-8601, optional>",
++     *    "entries": [{"productId": "...", "lotNumber": "<optional>", "quantity": <positive whole number>}]}
++     *
++     * CONSUMPTION is an OpenBoxes Consumption (stock out, refused if the lot has less on hand);
++     * RECEIPT an Adjustment credit (stock in). One transaction per call, numbered like any other, and
++     * product availability is refreshed. The comment makes a retry safe: a call whose comment already
++     * exists on this depot returns that transaction (duplicate: true) and posts nothing.
++     */
+     def create() {
+         String locationId = params?.location?.id ?: session?.warehouse?.id
+         Location location = Location.get(locationId)
+-
+-        if (!location) {
+-            throw new IllegalArgumentException("Cannot create stock adjustments without a location - sign in or provide location.id as a request parameter")
++        if (!location?.inventory) {
++            badRequest("Give location.id of a depot (with an inventory)")
++            return
+         }
+-
+-        def jsonObject = request.JSON
+-        List<StockAdjustment> stockAdjustments = new ArrayList<StockAdjustment>()
+-        bindStockAdjustments(stockAdjustments, jsonObject)
+-
+-        // FIXME Forgot there was already a command object for this
+-        stockAdjustments.each { StockAdjustment stockAdjustment ->
+-            AdjustStockCommand adjustStockCommand = new AdjustStockCommand()
+-            adjustStockCommand.inventoryItem = stockAdjustment.inventoryItem
+-            adjustStockCommand.quantity = stockAdjustment.quantityAdjusted
+-            adjustStockCommand.comment = stockAdjustment.comments
+-            adjustStockCommand.location = location
+-            adjustStockCommand.binLocation = stockAdjustment.binLocation
+-            inventoryService.adjustStock(adjustStockCommand)
++        if (!(request.JSON instanceof JSONObject)) {
++            badRequest("The body must be an object: {transactionType, comment, entries}")
++            return
+         }
+-
+-        render([data: stockAdjustments] as JSON)
+-    }
+-
+-
+-    private void bindStockAdjustments(List<StockAdjustment> stockAdjustments, JSONArray jsonArray) {
+-        jsonArray.each {
+-            stockAdjustments << bindStockAdjustment(new StockAdjustment(), it)
++        JSONObject body = (JSONObject) request.JSON
++        String kind = body.transactionType as String
++        String typeId = kind == "CONSUMPTION" ? Constants.CONSUMPTION_TRANSACTION_TYPE_ID :
++                kind == "RECEIPT" ? Constants.ADJUSTMENT_CREDIT_TRANSACTION_TYPE_ID : null
++        if (!typeId) {
++            badRequest("transactionType must be CONSUMPTION or RECEIPT")
++            return
+         }
+-    }
+-
+-//    void bindStockAdjustmentData(List<StockAdjustment> stockAdjustments, JSONObject jsonObject) {
+-//        stockAdjustments << bindStockAdjustmentData(new StockAdjustment(), jsonObject)
+-//    }
+-
+-    private StockAdjustment bindStockAdjustment(StockAdjustment stockAdjustment, JSONObject jsonObject) {
+-        bindData(stockAdjustment, jsonObject)
+-
+-        if (!stockAdjustment.inventoryItem) {
+-            Product product = Product.get(jsonObject.productId)
+-            Date expirationDate = jsonObject.expirationDate ? Constants.EXPIRATION_DATE_FORMATTER.parse(jsonObject.expirationDate) : null
+-            stockAdjustment.inventoryItem = inventoryService.findOrCreateInventoryItem(product, jsonObject.lotNumber, expirationDate)
++        String reference = (body.comment as String)?.trim()
++        if (!reference) {
++            badRequest("comment (the caller's unique reference) is required")
++            return
++        }
++        Transaction existing = Transaction.findByInventoryAndComment(location.inventory, reference)
++        if (existing) {
++            render([data: [id: existing.id, transactionNumber: existing.transactionNumber, duplicate: true]] as JSON)
++            return
++        }
++        JSONArray entries = body.entries instanceof JSONArray ? (JSONArray) body.entries : null
++        if (!entries) {
++            badRequest("entries must list at least one product")
++            return
+         }
+ 
+-        return stockAdjustment
++        Date now = new Date()
++        Date transactionDate = body.transactionDate ? Date.from(java.time.Instant.parse(body.transactionDate as String)) : now
++        if (transactionDate.after(now)) {
++            transactionDate = now
++        }
++        Transaction transaction = new Transaction(transactionType: TransactionType.get(typeId),
++                inventory: location.inventory, transactionDate: transactionDate, comment: reference)
++        List<Product> products = []
++        for (Object row : entries) {
++            JSONObject e = (JSONObject) row
++            Product product = Product.get(e.productId as String)
++            if (!product) {
++                badRequest("No product ${e.productId}")
++                return
++            }
++            Integer quantity = e.quantity as Integer
++            if (!quantity || quantity <= 0) {
++                badRequest("quantity of ${product.productCode} must be a positive whole number")
++                return
++            }
++            String lotNumber = (e.lotNumber as String)?.trim() ?: null
++            InventoryItem inventoryItem = inventoryService.findOrCreateInventoryItem(product, lotNumber, null)
++            if (kind == "CONSUMPTION") {
++                Integer onHand = inventoryService.getQuantity(location.inventory, inventoryItem) ?: 0
++                if (onHand < quantity) {
++                    badRequest("Not enough ${product.productCode} (lot ${lotNumber ?: '-'}) at ${location.name}: ${onHand} on hand, ${quantity} to consume")
++                    return
++                }
++            }
++            transaction.addToTransactionEntries(new TransactionEntry(product: product, inventoryItem: inventoryItem, quantity: quantity))
++            products << product
++        }
++        // Two transactions for a product at the same instant confuse OpenBoxes' quantity reports.
++        int tries = 0
++        while (inventoryService.hasTransactionEntriesOnDate(location, transaction.transactionDate, products) && tries++ < 10) {
++            transaction.transactionDate = new Date(transaction.transactionDate.time - 1000)
++        }
++        transaction.transactionNumber = inventoryService.generateTransactionNumber(transaction)
++        if (!transaction.save(flush: true)) {
++            throw new ValidationException("Invalid stock change", transaction.errors)
++        }
++        productAvailabilityService.refreshProductsAvailability(location.id, products*.id.unique(), false)
++        log.info "K Garden stock change ${kind} ${transaction.transactionNumber} at ${location.name}: ${reference}"
++        render([data: [id: transaction.id, transactionNumber: transaction.transactionNumber, duplicate: false]] as JSON)
+     }
+ 
++    private void badRequest(String message) {
++        log.warn "K Garden stock change refused: " + message
++        response.status = 400
++        render([errorCode: 400, errorMessage: message] as JSON)
++    }
+ }
+-

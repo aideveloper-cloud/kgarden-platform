@@ -34,4 +34,5 @@ with zipfile.ZipFile(sys.argv[1], "w") as dst:
         dst.write("out/" + p, "WEB-INF/classes/" + p, compress_type=zipfile.ZIP_DEFLATED)
 print("patched classes:", len(compiled))
 PY
+python3 "$here/brand-war.py" "$here/openboxes-kgarden.war"   # KGF-Warehouse logo, icon and name
 echo "built $here/openboxes-kgarden.war"

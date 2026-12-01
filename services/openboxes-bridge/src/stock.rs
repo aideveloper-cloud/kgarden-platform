@@ -9,6 +9,8 @@
 //! | Transfer Out (DEBIT)                                    | Material Transfer depot -> transit       |
 //! | Product Inventory / Inventory Baseline / Inventory      | none: a count snapshot; OpenBoxes posts  |
 //! |                                                         | the difference as an Adjustment          |
+//! | OpenMES production: receipt `openmes-<order>-p<n>` + its | ONE Manufacture at the depot: materials  |
+//! | consumption `openmes-<order>-p<n>-use`                   | out, goods in, valued from the materials |
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -187,7 +189,37 @@ fn process(ctx: &mut Ctx, t: &Value) -> Result<Result_> {
         .get(&depot)
         .with_context(|| format!("no ERPNext warehouse mapped for OpenBoxes depot '{depot}' (BRIDGE_WAREHOUSES)"))?
         .clone();
+
+    // Production (services/openmes-bridge): the finished goods (`openmes-<order>-p<n>`) and the
+    // materials they used (`<same>-use`) become ONE Manufacture entry, so ERPNext values the goods
+    // from the materials. The material transaction alone is therefore skipped. Scrap (-scrap) and goods
+    // with no materials (-only) stay a plain Material Issue / Receipt.
+    if let Some(reference) = t["comment"].as_str().filter(|c| c.starts_with("openmes-")) {
+        if reference.ends_with("-use") {
+            return Ok(Result_::Skipped("production material use: posted with its finished goods as one Manufacture entry".into()));
+        }
+        if !reference.ends_with("-scrap") && !reference.ends_with("-only") {
+            if !matches!(kind, Kind::Adjust(s) if s > 0.0) {
+                bail!("production result {reference} is not a receipt ({type_name})");
+            }
+            return manufacture(ctx, t, &base_key, reference, &depot, &warehouse);
+        }
+    }
+    // Purchasing: a Transfer In from a supplier is goods received against an ERPNext Purchase Order (sent to
+    // OpenBoxes by `orders`): a Purchase Receipt on that PO, at the PO price, for what was actually received.
+    if matches!(kind, Kind::TransferIn) {
+        if let Some(supplier) = supplier_source(ctx, t)? {
+            return purchase_receipt(ctx, t, &base_key, &supplier, &warehouse);
+        }
+    }
     let transit = ctx.cfg.transit_warehouse.clone();
+    // Construction (services/site-bridge): a Transfer Out to a site location (an OpenBoxes Ward whose description
+    // is "cerp:<ConstructionERP project id>") is material issued to that project: a Material Issue on its ERPNext
+    // Project (project costing), not a transfer to the transit warehouse.
+    let site_project = match kind {
+        Kind::TransferOut => site_project(ctx, t)?,
+        _ => None,
+    };
 
     // (purpose, from, to) -> rows
     let mut groups: Vec<(Target, Vec<Value>)> = Vec::new();
@@ -200,6 +232,7 @@ fn process(ctx: &mut Ctx, t: &Value) -> Result<Result_> {
         }
         let target = match kind {
             Kind::TransferIn => ("Material Transfer", Some(transit.clone()), Some(warehouse.clone())),
+            Kind::TransferOut if site_project.is_some() => ("Material Issue", Some(warehouse.clone()), None),
             Kind::TransferOut => ("Material Transfer", Some(warehouse.clone()), Some(transit.clone())),
             Kind::Adjust(sign) if qty * sign > 0.0 => ("Material Receipt", None, Some(warehouse.clone())),
             Kind::Adjust(_) => ("Material Issue", Some(warehouse.clone()), None),
@@ -232,7 +265,7 @@ fn process(ctx: &mut Ctx, t: &Value) -> Result<Result_> {
             continue;
         }
         all_existing = false;
-        let doc = json!({
+        let mut doc = json!({
             "doctype": "Stock Entry",
             "stock_entry_type": purpose,
             "purpose": purpose,
@@ -246,11 +279,80 @@ fn process(ctx: &mut Ctx, t: &Value) -> Result<Result_> {
             "items": rows,
             "docstatus": 1,
         });
+        if let Some(project) = &site_project {
+            doc["project"] = json!(project);
+            for row in doc["items"].as_array_mut().into_iter().flatten() {
+                row["project"] = json!(project);
+            }
+        }
         let created = ctx.erp.insert("Stock Entry", &doc)?;
         names.push(created["name"].as_str().unwrap_or_default().to_string());
     }
     let joined = names.join(", ");
     Ok(if all_existing { Result_::Existing(joined) } else { Result_::Posted(joined) })
+}
+
+/// One production result: the OpenBoxes receipt of finished goods `t` plus its material use
+/// (`<reference>-use`, posted first by the OpenMES bridge) -> one Manufacture Stock Entry at the line's warehouse.
+fn manufacture(ctx: &mut Ctx, t: &Value, key: &str, reference: &str, depot: &str, warehouse: &str) -> Result<Result_> {
+    if let Some(name) = existing(ctx.erp, key)? {
+        return Ok(Result_::Existing(name));
+    }
+    let use_ref = format!("{reference}-use");
+    let found = ctx.ob.search("transaction", "comment", &use_ref)?;
+    let Some(uses) = found.first() else {
+        bail!("material use {use_ref} is not in OpenBoxes yet (the OpenMES bridge posts it first)");
+    };
+    let uses_id = uses["id"].as_str().context("material use without id")?;
+    let uses = ctx.ob.generic_cached("transaction", uses_id)?;
+    let use_depot = depot_name(ctx.ob, &uses)?;
+    if use_depot != depot {
+        bail!("{reference}: goods received at '{depot}' but materials used at '{use_depot}'");
+    }
+    let raw: Target = ("Manufacture", Some(warehouse.to_string()), None);
+    let fg: Target = ("Manufacture", None, Some(warehouse.to_string()));
+    let mut rows = Vec::new();
+    for e in uses["transactionEntries"].as_array().cloned().unwrap_or_default() {
+        let entry = ctx.ob.generic_cached("transactionEntry", e["id"].as_str().context("entry without id")?)?;
+        let qty = entry["quantity"].as_f64().unwrap_or(0.0).abs();
+        if qty > 0.0 {
+            rows.push(entry_row(ctx, &entry, qty, &raw)?);
+        }
+    }
+    let mut fg_qty = 0.0;
+    for e in t["transactionEntries"].as_array().cloned().unwrap_or_default() {
+        let entry = ctx.ob.generic_cached("transactionEntry", e["id"].as_str().context("entry without id")?)?;
+        let qty = entry["quantity"].as_f64().unwrap_or(0.0).abs();
+        if qty > 0.0 {
+            let mut row = entry_row(ctx, &entry, qty, &fg)?;
+            row["is_finished_item"] = json!(1);
+            fg_qty += row["qty"].as_f64().unwrap_or(0.0);
+            rows.push(row);
+        }
+    }
+    if fg_qty == 0.0 {
+        return Ok(Result_::Skipped("no quantities".into()));
+    }
+    let at = t["transactionDate"].as_str().and_then(|d| d.parse::<DateTime<Utc>>().ok()).unwrap_or_else(Utc::now)
+        + Duration::hours(ctx.cfg.tz_offset_hours);
+    let doc = json!({
+        "doctype": "Stock Entry",
+        "stock_entry_type": "Manufacture",
+        "purpose": "Manufacture",
+        "company": ctx.cfg.company,
+        "from_bom": 0,
+        "fg_completed_qty": fg_qty,
+        "set_posting_time": 1,
+        "posting_date": at.format("%Y-%m-%d").to_string(),
+        "posting_time": at.format("%H:%M:%S").to_string(),
+        "kg_idempotency_key": key,
+        "remarks": format!("OpenBoxes {} + {} (production): {reference}",
+            t["transactionNumber"].as_str().unwrap_or_default(), uses["transactionNumber"].as_str().unwrap_or(uses_id)),
+        "items": rows,
+        "docstatus": 1,
+    });
+    let created = ctx.erp.insert("Stock Entry", &doc)?;
+    Ok(Result_::Posted(created["name"].as_str().unwrap_or_default().to_string()))
 }
 
 /// (Stock Entry purpose, from warehouse, to warehouse)
@@ -267,12 +369,16 @@ enum Kind {
 /// The Stock Entry already in ERPNext under this key (an earlier run posted it but did not record it).
 /// A draft left by an interrupted run is submitted; a cancelled one counts as handled by a person.
 fn existing(erp: &Erp, key: &str) -> Result<Option<String>> {
-    let found = erp.list("Stock Entry", &["name", "docstatus"], json!([["kg_idempotency_key", "=", key]]), "creation asc", 0, 1)?;
+    existing_doc(erp, "Stock Entry", key)
+}
+
+fn existing_doc(erp: &Erp, doctype: &str, key: &str) -> Result<Option<String>> {
+    let found = erp.list(doctype, &["name", "docstatus"], json!([["kg_idempotency_key", "=", key]]), "creation asc", 0, 1)?;
     let Some(se) = found.first() else { return Ok(None) };
     let name = se["name"].as_str().unwrap_or_default().to_string();
     match se["docstatus"].as_i64() {
         Some(0) => {
-            erp.submit("Stock Entry", &name)?;
+            erp.submit(doctype, &name)?;
         }
         Some(2) => warn!(stock_entry = %name, key, "was cancelled in ERPNext; not posted again"),
         _ => {}
@@ -286,7 +392,16 @@ fn entry_row(ctx: &mut Ctx, entry: &Value, qty_ob: f64, target: &Target) -> Resu
         Some(ii) => ctx.ob.generic_cached("inventoryItem", ii)?["lotNumber"].as_str().map(String::from),
         None => None,
     };
-    let pid = entry["product"]["id"].as_str().context("entry without product")?;
+    // Shipment-based entries (Transfer Out of an outbound stock movement) carry only the inventory item,
+    // whose product is the entry's product.
+    let pid = match entry["product"]["id"].as_str() {
+        Some(p) => p.to_string(),
+        None => {
+            let ii = entry["inventoryItem"]["id"].as_str().context("entry without product or inventory item")?;
+            ctx.ob.generic_cached("inventoryItem", ii)?["product"]["id"].as_str().context("inventory item without product")?.to_string()
+        }
+    };
+    let pid = pid.as_str();
     let product = ctx.ob.generic_cached("product", pid)?;
     let code = product["productCode"].as_str().context("product without productCode")?.to_string();
     let item = erp_item(ctx, &code)?;
@@ -319,6 +434,113 @@ fn entry_row(ctx: &mut Ctx, entry: &Value, qty_ob: f64, target: &Target) -> Resu
 }
 
 /// Depot name of the transaction's inventory (inventory -> warehouse location).
+/// The supplier's name when this transaction's source is an OpenBoxes Supplier location, else None.
+fn supplier_source(ctx: &mut Ctx, t: &Value) -> Result<Option<String>> {
+    let Some(src) = t["source"]["id"].as_str() else { return Ok(None) };
+    let loc = ctx.ob.generic_cached("location", src)?;
+    let kind = loc["locationType"]["locationTypeCode"].as_str().or(loc["locationType"]["name"].as_str()).unwrap_or_default();
+    Ok(kind.eq_ignore_ascii_case("SUPPLIER").then(|| loc["name"].as_str().unwrap_or(src).to_string()))
+}
+
+/// Goods received from a supplier -> one submitted Purchase Receipt against the ERPNext Purchase Order named in
+/// the inbound movement ("erpnext-po:<PO>"), made with ERPNext's own mapping from the PO (rates, links, taxes),
+/// with the quantities actually received, into the depot's warehouse.
+fn purchase_receipt(ctx: &mut Ctx, t: &Value, key: &str, supplier: &str, warehouse: &str) -> Result<Result_> {
+    if let Some(name) = existing_doc(ctx.erp, "Purchase Receipt", key)? {
+        return Ok(Result_::Existing(name));
+    }
+    let movement = t["requisition"]["id"].as_str().context("receipt without its stock movement")?;
+    let description = ctx.ob.get(&format!("/api/stockMovements/{movement}"))?["data"]["description"].as_str().unwrap_or_default().to_string();
+    let Some(po) = description.strip_prefix(crate::orders::PO_PREFIX).map(str::trim) else {
+        bail!("received from supplier '{supplier}' without an ERPNext Purchase Order (inbound movement '{description}'): receive purchases against the PO the bridge sends");
+    };
+    // received quantity per item, in ERPNext stock units
+    let mut received: Vec<(String, f64)> = Vec::new();
+    for e in t["transactionEntries"].as_array().cloned().unwrap_or_default() {
+        let entry = ctx.ob.generic_cached("transactionEntry", e["id"].as_str().context("entry without id")?)?;
+        let qty = entry["quantity"].as_f64().unwrap_or(0.0).abs();
+        if qty == 0.0 {
+            continue;
+        }
+        let code = entry_product_code(ctx, &entry)?;
+        let item = erp_item(ctx, &code)?;
+        let (_, factor) = openboxes_unit(item["stock_uom"].as_str().unwrap_or("Nos"));
+        match received.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, q)) => *q += qty / factor,
+            None => received.push((code, qty / factor)),
+        }
+    }
+    let mut doc = ctx.erp.call("erpnext.buying.doctype.purchase_order.mapper.make_purchase_receipt", &json!({ "source_name": po }))?;
+    if doc.is_null() {
+        bail!("ERPNext could not make a Purchase Receipt from {po}");
+    }
+    let mut rows = Vec::new();
+    for (code, mut left) in received {
+        for row in doc["items"].as_array().cloned().unwrap_or_default().into_iter().filter(|r| r["item_code"] == code.as_str()) {
+            if left <= 1e-9 {
+                break;
+            }
+            let cf = row["conversion_factor"].as_f64().unwrap_or(1.0);
+            let open = row["qty"].as_f64().unwrap_or(0.0) * cf; // still to receive, stock units
+            let take = left.min(open);
+            if take <= 1e-9 {
+                continue;
+            }
+            let mut r = row.clone();
+            r["qty"] = json!(take / cf);
+            r["received_qty"] = json!(take / cf);
+            r["stock_qty"] = json!(take);
+            r["warehouse"] = json!(warehouse);
+            rows.push(r);
+            left -= take;
+        }
+        if left > 1e-6 {
+            bail!("{left} {code} received from '{supplier}' is more than {po} still expects");
+        }
+    }
+    if rows.is_empty() {
+        return Ok(Result_::Skipped(format!("nothing left to receive on {po}")));
+    }
+    let at = t["transactionDate"].as_str().and_then(|d| d.parse::<DateTime<Utc>>().ok()).unwrap_or_else(Utc::now)
+        + Duration::hours(ctx.cfg.tz_offset_hours);
+    doc["items"] = json!(rows);
+    doc["set_warehouse"] = json!(warehouse);
+    doc["set_posting_time"] = json!(1);
+    doc["posting_date"] = json!(at.format("%Y-%m-%d").to_string());
+    doc["posting_time"] = json!(at.format("%H:%M:%S").to_string());
+    doc["kg_idempotency_key"] = json!(key);
+    doc["remarks"] = json!(format!("OpenBoxes {} (receipt from {supplier}): {po}", t["transactionNumber"].as_str().unwrap_or("?")));
+    doc["docstatus"] = json!(1);
+    let created = ctx.erp.insert("Purchase Receipt", &doc)?;
+    Ok(Result_::Posted(created["name"].as_str().unwrap_or_default().to_string()))
+}
+
+/// An entry's product code (shipment entries carry only the inventory item, whose product it is).
+fn entry_product_code(ctx: &mut Ctx, entry: &Value) -> Result<String> {
+    let pid = match entry["product"]["id"].as_str() {
+        Some(p) => p.to_string(),
+        None => {
+            let ii = entry["inventoryItem"]["id"].as_str().context("entry without product or inventory item")?;
+            ctx.ob.generic_cached("inventoryItem", ii)?["product"]["id"].as_str().context("inventory item without product")?.to_string()
+        }
+    };
+    Ok(ctx.ob.generic_cached("product", &pid)?["productCode"].as_str().context("product without productCode")?.to_string())
+}
+
+/// The ERPNext Project of a Transfer Out's destination when that destination is a construction site
+/// ("cerp:<id>" in the OpenBoxes location description), else None. A site without its ERPNext Project yet
+/// fails, so the issue waits for `site-bridge sites` instead of being booked as a plain transfer.
+fn site_project(ctx: &mut Ctx, t: &Value) -> Result<Option<String>> {
+    let Some(dest) = t["destination"]["id"].as_str() else { return Ok(None) };
+    let loc = ctx.ob.generic_cached("location", dest)?;
+    let Some(cerp_id) = loc["description"].as_str().and_then(|d| d.strip_prefix("cerp:")) else { return Ok(None) };
+    let found = ctx.erp.list("Project", &["name"], json!([["kg_cerp_id", "=", cerp_id]]), "creation asc", 0, 1)?;
+    let Some(project) = found.first() else {
+        bail!("site '{}' has no ERPNext Project (kg_cerp_id {cerp_id}) yet: run site-bridge sites", loc["name"].as_str().unwrap_or(dest));
+    };
+    Ok(Some(project["name"].as_str().unwrap_or_default().to_string()))
+}
+
 fn depot_name(ob: &Ob, t: &Value) -> Result<String> {
     let inv = t["inventory"]["id"].as_str().context("transaction without inventory")?;
     let loc_id = ob.generic_cached("inventory", inv)?["warehouse"]["id"].as_str().context("inventory without warehouse")?.to_string();

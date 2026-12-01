@@ -69,8 +69,11 @@ impl Ob {
             if !(200..300).contains(&status) {
                 bail!("OpenBoxes {status}: {}", ob_error(&text));
             }
-            let v: Value = serde_json::from_str(&text).with_context(|| format!("OpenBoxes answer is not JSON: {}", truncate(&text, 200)))?;
-            return Ok(v);
+            if text.trim().is_empty() {
+                return Ok(Value::Null); // status changes answer 200 with no body
+            }
+            // a few calls (chooseLocation) answer a success in plain text
+            return Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)));
         }
         bail!("OpenBoxes keeps refusing the bridge's session")
     }
@@ -83,6 +86,11 @@ impl Ob {
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
         let url = format!("{}{}", self.base, path);
         self.send(|| self.http.post(&url).json(body))
+    }
+
+    pub fn put(&self, path: &str) -> Result<Value> {
+        let url = format!("{}{}", self.base, path);
+        self.send(|| self.http.put(&url))
     }
 
     /// One object of the generic API (/api/generic/<resource>/<id>), cached for the bridge's lifetime.
