@@ -1,0 +1,137 @@
+diff --git a/backend/app/Http/Controllers/Web/KeycloakController.php b/backend/app/Http/Controllers/Web/KeycloakController.php
+index b0d723c..3f1f49b 100644
+--- a/backend/app/Http/Controllers/Web/KeycloakController.php
++++ b/backend/app/Http/Controllers/Web/KeycloakController.php
+@@ -6,6 +6,8 @@
+ use App\Models\User;
+ use Illuminate\Http\Request;
+ use Illuminate\Support\Facades\Auth;
++use Illuminate\Support\Facades\Cache;
++use Illuminate\Support\Facades\DB;
+ use Illuminate\Support\Facades\Http;
+ use Illuminate\Support\Facades\Log;
+ use Illuminate\Support\Str;
+@@ -134,6 +136,10 @@ public function callback(Request $request)
+         Auth::login($user, false);
+         $request->session()->regenerate();
+         $request->session()->put('kg_oidc_id_token', $idToken);
++        if (! empty($claims['sid'])) {
++            // which Keycloak session this sign-in came from, for Keycloak's back-channel logout
++            Cache::put('kg_kc_sid:'.$claims['sid'], $request->session()->getId(), now()->addDays(2));
++        }
+         $user->update(['last_login_at' => now()]);
+         Log::info('K Garden sign-in through Keycloak', ['user' => $user->username]);
+ 
+@@ -153,6 +159,85 @@ public static function logoutUrl(?string $idToken): ?string
+         ]);
+     }
+ 
++    /**
++     * One sign-out for all of K Garden: Keycloak POSTs a signed logout_token here (server to server) when a
++     * K Garden session ends anywhere (OpenID Connect Back-Channel Logout 1.0). The OpenMES session opened from
++     * that Keycloak session is deleted, so a shared tablet is not left signed in as the previous person.
++     */
++    public function backchannelLogout(Request $request)
++    {
++        $raw = (string) $request->input('logout_token', '');
++        $claims = self::enabled() ? self::verified($raw) : null;
++        if (! $claims || ! isset(($claims['events'] ?? [])['http://schemas.openid.net/event/backchannel-logout'])
++            || isset($claims['nonce']) || empty($claims['sid'])) {
++            Log::info('K Garden back-channel logout refused: token not valid');
++
++            return response()->json(['error' => 'invalid_request'], 400);
++        }
++        $sessionId = Cache::pull('kg_kc_sid:'.$claims['sid']);
++        $ended = $sessionId ? DB::table(config('session.table', 'sessions'))->where('id', $sessionId)->delete() : 0;
++        Log::info('K Garden back-channel logout', ['sessions_ended' => $ended]);
++
++        return response()->noContent(200)->header('Cache-Control', 'no-store');
++    }
++
++    /** The token's claims when its RS256 signature (Keycloak's keys), issuer, audience and age check out. */
++    private static function verified(string $jwt): ?array
++    {
++        $parts = explode('.', $jwt);
++        if (count($parts) !== 3) {
++            return null;
++        }
++        $b64 = fn (string $v) => base64_decode(strtr($v, '-_', '+/').str_repeat('=', (4 - strlen($v) % 4) % 4), true);
++        $header = json_decode((string) $b64($parts[0]), true) ?: [];
++        if (($header['alg'] ?? '') !== 'RS256') {
++            return null;
++        }
++        $base = rtrim(config('services.keycloak.internal_issuer') ?: config('services.keycloak.issuer'), '/');
++        $keys = Cache::remember('kg_kc_jwks', 3600, fn () => Http::timeout(10)->get($base.'/protocol/openid-connect/certs')->json('keys') ?? []);
++        $jwk = collect($keys)->first(fn ($k) => ($k['kid'] ?? null) === ($header['kid'] ?? '') && ($k['kty'] ?? '') === 'RSA');
++        if (! $jwk) {
++            Cache::forget('kg_kc_jwks');   // Keycloak may have rotated its keys
++
++            return null;
++        }
++        $ok = openssl_verify($parts[0].'.'.$parts[1], (string) $b64($parts[2]), self::pem((string) $b64($jwk['n']), (string) $b64($jwk['e'])), OPENSSL_ALGO_SHA256);
++        if ($ok !== 1) {
++            return null;
++        }
++        $claims = json_decode((string) $b64($parts[1]), true) ?: [];
++        $issuers = array_filter([rtrim((string) config('services.keycloak.issuer'), '/'), rtrim((string) config('services.keycloak.internal_issuer'), '/')]);
++        $aud = (array) ($claims['aud'] ?? []);
++        if (! in_array($claims['iss'] ?? '', $issuers, true) || ! in_array(config('services.keycloak.client_id'), $aud, true)
++            || abs(time() - (int) ($claims['iat'] ?? 0)) > 300) {
++            return null;
++        }
++
++        return $claims;
++    }
++
++    /** An RSA public key (modulus, exponent) as PEM, for openssl_verify. */
++    private static function pem(string $n, string $e): string
++    {
++        $int = fn (string $v) => "\x02".self::len(ltrim($v, "\x00") !== '' && ord(ltrim($v, "\x00")[0]) > 127 ? "\x00".ltrim($v, "\x00") : ltrim($v, "\x00"));
++        $rsa = "\x30".self::len($int($n).$int($e));
++        $spki = "\x30".self::len("\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00"."\x03".self::len("\x00".$rsa));
++
++        return "-----BEGIN PUBLIC KEY-----\n".chunk_split(base64_encode($spki), 64, "\n")."-----END PUBLIC KEY-----\n";
++    }
++
++    /** DER length prefix followed by the content. */
++    private static function len(string $content): string
++    {
++        $l = strlen($content);
++        if ($l < 128) {
++            return chr($l).$content;
++        }
++        $bytes = ltrim(pack('N', $l), "\x00");
++
++        return chr(0x80 | strlen($bytes)).$bytes.$content;
++    }
++
+     private static function payload(string $jwt): array
+     {
+         $parts = explode('.', $jwt);
+diff --git a/backend/bootstrap/app.php b/backend/bootstrap/app.php
+index 91e230c..896adb7 100644
+--- a/backend/bootstrap/app.php
++++ b/backend/bootstrap/app.php
+@@ -30,6 +30,7 @@
+         $middleware->validateCsrfTokens(except: [
+             'install/*',
+             'broadcasting/auth',
++            'auth/keycloak/backchannel-logout',   // K Garden: Keycloak's server-to-server sign-out (signed token)
+         ]);
+ 
+         // Append request logging at the end of the web stack so $request->user()
+diff --git a/backend/routes/web.php b/backend/routes/web.php
+index 4b5e0a9..6c26013 100644
+--- a/backend/routes/web.php
++++ b/backend/routes/web.php
+@@ -168,6 +168,10 @@ function registerImportRoutes(): void
+     Route::post('/register', [RegisterController::class, 'store'])->middleware('throttle:5,1');
+ });
+ 
++// K Garden: Keycloak's server-to-server sign-out (a signed logout_token; no CSRF, see bootstrap/app.php)
++Route::post('/auth/keycloak/backchannel-logout', [\App\Http\Controllers\Web\KeycloakController::class, 'backchannelLogout'])
++    ->name('keycloak.backchannel-logout')->middleware('throttle:60,1');
++
+ // 2FA challenge routes (no auth middleware — user is mid-login)
+ Route::get('/2fa/challenge', [\App\Http\Controllers\Web\TwoFactorChallengeController::class, 'show'])->name('two-factor.challenge');
+ Route::post('/2fa/challenge', [\App\Http\Controllers\Web\TwoFactorChallengeController::class, 'verify'])->name('two-factor.verify')->middleware('throttle:5,1');

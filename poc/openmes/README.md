@@ -1,0 +1,80 @@
+# OpenMES (Production, replaces Carbon — decided 2026-11-30)
+
+Carbon was too complex for K Garden's lines and its API / per-module rights are Enterprise-only. OpenMES
+(github.com/Mes-Open/OpenMes, AGPL-3.0, Laravel + PostgreSQL) is a small-plant MES: work orders, production
+runs (batches) and their steps on tablets, good / scrap with reasons, materials, and an **ERP integration
+API in the open core** (`/api/v1/erp/*`, `omk_` keys with scopes): import products, materials, BOMs,
+routings and work orders; read results with `?include=consumption,scrap,costs`; webhooks.
+
+Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg11` = patches 0001–0006; `-kg10` and older kept on ServerKG to roll back to).
+
+## Patches (apply to a v0.29.3 checkout, build with the upstream compose file)
+
+| Patch | What |
+|---|---|
+| `0001-keycloak-login.patch` | `KeycloakController`: `/login` goes straight to Keycloak (state + nonce, `prompt=login` by default for shared tablets, `ui_locales=th`); the callback matches username = employee code (else a **verified** email), never creates accounts, rotates the session, keeps the id_token; sign-out ends the Keycloak session (`id_token_hint`) and returns to `/login`. Password and PIN sign-in only for `KG_LOCAL_LOGIN_USERS` (default `admin`) via `/login?local=1`. Thai refusal pages; log lines `K Garden sign-in …`. |
+| `0002-thai.patch` | `lang/th.json`: the 807 strings of the operator screens, sign-in, layouts and shared components (admin screens still English), `th` in `available_locales`, and one locale list (`AppServiceProvider` used its own). Thai is chosen in Settings → System → language (DB setting `language`), not by `APP_LOCALE`. |
+| `0003-document-numbers.patch` | Automatic running numbers, ERPNext style `PREFIX-YYYY-#####`, restarting at 00001 each year: Work Orders made in OpenMES without a number `MO-` (a number typed in, and ERPNext orders from the bridge, keep theirs), batches `BT-`, scrap reports `SC-`, issues `IS-`. One counter per series, year and tenant in table `document_series` (`INSERT … ON CONFLICT … RETURNING`, safe with several workers); the number is set when the record is created and never changes. New column `document_no` on batches / scrap_entries / issues; the migration numbers existing rows in the order they were made. Prefixes in `config/kg_numbering.php` (env `KG_NUMBER_PREFIX_WORK_ORDER` …). Screens show the numbers (Thai: เลขที่เอกสาร); the Work Order form says อัตโนมัติ (เว้นว่างไว้). LOT numbers are automatic by default on new batches (operator form ticked, API unless `auto_lot=false`) from OpenMES' own LOT sequence, skipped quietly when no sequence is set. |
+| `0004-kgf-branding.patch` | K Garden look (2026-12-01): shown as **KGF-Production**. KGF logo and mark replace `logo_open_mes*.png` (same file names, so every screen picks them up), KGF favicon / app icons, manifest name, accent colour KGF orange (`--om-accent` #d97f06 light / #f5a623 dark), larger logo on the sign-in page. Screen texts that say “OpenMES” show “KGF-Production” (one rule in `lib/i18n.js`; technical names such as the `X-OpenMES-Timestamp` header stay). The sign-in refusal page and the two-factor app entry also say KGF-Production. Server setting `APP_NAME=KGF-Production` in `.env` (tab title). |
+| `0005-backchannel-logout.patch` | One sign-out for all K Garden apps: the sign-in remembers its Keycloak session (`sid`, in the cache); `POST /auth/keycloak/backchannel-logout` (no CSRF; a logout_token checked against Keycloak's keys, issuer, audience, age) deletes that OpenMES session. |
+| `0006-thai-operator-screens.patch` | More Thai (2026-12-01): every string on the operator screens (queue, workstation, SN labels, packing station), the shared tables, filters and date pickers, and the supervisor screens - 272 more, `lang/th.json` now 1097. Operator tab titles go through the translation too. |
+
+Settings (backend env): `KEYCLOAK_ISSUER` (browser address of the realm), `KEYCLOAK_INTERNAL_ISSUER` (as the
+server reaches it), `KEYCLOAK_CLIENT_ID=openmes`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_PROMPT` (default
+`login`), `KG_LOCAL_LOGIN_USERS`. Always set `OPENMES_TELEMETRY=false` (it reports to getopenmes.com by
+default). Keycloak: client `openmes` (`setup-realm.sh`), team gate `gate-openmes` for ทีมผลิต and
+ผู้ดูแลระบบ (`setup-teams.sh`).
+
+Modules switched on for K Garden (Settings → Modules): reports, materials, quality, erp — the rest off.
+
+## Tested 2026-11-30 (Mac test stack, Keycloak at kc.localhost:8020)
+
+* ERP API, 9 checks: materials / product / BOM (FG-POST = 2 × RM-PIPE + 1 × RM-PLATE) / work order import,
+  operator run of 5 → 4 good + 1 scrap with reason → `include=consumption,scrap` gives 10 pipes, 5 plates,
+  scrap 1 with its reason.
+* Sign-in, 15 checks: straight to Keycloak with state/nonce/prompt, Thai refusal without an account, sign-in
+  with session rotation, Thai UI, sign-out ends Keycloak, other team refused by the gate, password and PIN off
+  for non-listed accounts. Note `/login` is throttled to 10 a minute per address.
+
+## On ServerKG (2026-11-30, replaces Carbon)
+
+`~/server/apps/kgarden-openmes` (compose project `kgarden-openmes`, Colima `default`, 127.0.0.1:8026): the upstream
+`docker-compose.yml` + `Caddyfile` + `compose.override.yml` (Keycloak settings), `.env` mode 600 (generated
+passwords, `OPENMES_TELEMETRY=false`, `OPENMES_VERSION=0.29.3-kg1`, image built on the dev Mac and loaded with
+`docker save | ssh … docker load`). Keycloak: browsers use `http://kc.localhost:8020`, the backend
+`http://host.lima.internal:8025` (the Mac's `ssh -R 8025:127.0.0.1:8020` tunnel). From the Mac:
+`ssh -N -L 8026:127.0.0.1:8026 server@192.168.1.10` → http://localhost:8026. After changing the plant language in
+the database, restart the backend (Octane reads it once per worker). Modules: reports, materials, quality, erp;
+line POST-LINE; ERP key for the bridge.
+
+Checked there: sign-in 15/15, home page 14/14 (production tile → OpenMES; other teams refused), access sync
+creates OpenMES accounts (t0002; a Thai name OpenMES refuses becomes the employee code), and Work Order
+MFG-WO-2026-00046 (4 × FG-POST, 3 good + 1 scrap) → OpenBoxes → ERPNext Manufacture MAT-STE-2026-00407 (3 posts at
+380.36 = all material used). Logs: no errors (Postgres reports `system_settings` missing 26 times on the very
+first start, before the migrations create it).
+
+## K Garden settings (2026-12-01)
+
+* **One K Garden sign-in**: `KEYCLOAK_PROMPT=` (empty) in `.env`, so OpenMES does not ask for the password again
+  when the person already signed in at the home page (the patch's default `login` asked every time; people found
+  two password prompts too many). Signing out on a shared tablet still ends the Keycloak session.
+* **Lines**: an operator without a line sees "ไม่ได้กำหนดไลน์ผลิต" and nothing to do. The access sync puts every
+  OpenMES person on their lines (OPENMES scope rows → `OPENMES_LINES`, else every active line); with one line
+  OpenMES opens its work order queue straight away.
+* **LOT numbers**: one LOT sequence for all products, `LOT-2026-00001`, yearly reset:
+  `tail -n +2 poc/openmes/lot-numbering.php | docker exec -i kgarden-openmes-backend php artisan tinker`
+  (Settings → LOT sequences shows it; a product can get its own).
+* **Document numbers (kg3/kg4, 2026-12-01)**: DB backed up first (`backups/openmes-before-kg3-…sql.gz`,
+  `…-kg4-…`); existing rows numbered BT-2026-00001…00009, SC-2026-00001…00005. Test
+  `scripts/platform/test_document_numbers.py` (8 checks: MO consecutive, typed number kept, BT, LOT, opt-out, SC,
+  IS) passes; its Work Orders are cancelled at the end, their numbers stay used.
+* **Thai lists**: statuses, downtime reasons, scrap reasons and issue types are seed data, not translations:
+  `tail -n +2 poc/openmes/thai-master-data.php | docker exec -i kgarden-openmes-backend php artisan tinker`.
+
+## Open
+
+* Bridges: ERPNext → OpenMES (items, BOM, work orders) and OpenMES → OpenBoxes (consumption + receipt), then
+  the existing ERPNext Manufacture mirror. Installation currency THB (default PLN). The ERP read showed the
+  order still `PENDING` after production — check.
+* Accounts: the access sync should create OpenMES users (username = employee code) for ทีมผลิต.
+* Thai for the admin / supervisor screens (≈2,100 more strings).

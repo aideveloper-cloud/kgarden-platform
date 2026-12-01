@@ -1,0 +1,469 @@
+diff --git a/backend/app/Http/Controllers/Api/V1/BatchController.php b/backend/app/Http/Controllers/Api/V1/BatchController.php
+index 0e2f124..c11cb2e 100644
+--- a/backend/app/Http/Controllers/Api/V1/BatchController.php
++++ b/backend/app/Http/Controllers/Api/V1/BatchController.php
+@@ -67,8 +67,17 @@ public function store(Request $request, WorkOrder $workOrder): JsonResponse
+             'target_qty' => 'required|numeric|min:0.01',
+             'workstation_id' => 'nullable|exists:workstations,id',
+             'lot_number' => 'nullable|string|max:50',
++            'auto_lot' => 'nullable|boolean',
+         ]);
+ 
++        // K Garden: no LOT given -> the next number from the LOT sequence (auto_lot=false opts out)
++        if (empty($validated['lot_number']) && $request->boolean('auto_lot', true)) {
++            $lots = app(\App\Services\Lot\LotService::class);
++            if ($lots->previewNext($workOrder->productType) !== null) {
++                $validated['lot_number'] = $lots->generateLot($workOrder->productType);
++            }
++        }
++
+         // Check if adding this batch would exceed planned qty
+         $totalTargetQty = $workOrder->batches()->sum('target_qty') + $validated['target_qty'];
+         $allowOverproduction = config('openmmes.allow_overproduction', false);
+diff --git a/backend/app/Http/Controllers/Web/Operator/BatchController.php b/backend/app/Http/Controllers/Web/Operator/BatchController.php
+index 5fb5617..781ed14 100644
+--- a/backend/app/Http/Controllers/Web/Operator/BatchController.php
++++ b/backend/app/Http/Controllers/Web/Operator/BatchController.php
+@@ -483,7 +483,8 @@ public function store(Request $request)
+         try {
+             $lotNumber = $request->input('lot_number');
+ 
+-            if ($request->boolean('auto_lot') && ! $lotNumber) {
++            // K Garden: auto LOT is the default; skip it quietly when no LOT sequence is set up
++            if ($request->boolean('auto_lot') && ! $lotNumber && $this->lotService->previewNext($workOrder->productType) !== null) {
+                 $lotNumber = $this->lotService->generateLot($workOrder->productType);
+             }
+ 
+diff --git a/backend/app/Http/Requests/Api/V1/StoreWorkOrderRequest.php b/backend/app/Http/Requests/Api/V1/StoreWorkOrderRequest.php
+index 03a51ac..f8f32cf 100644
+--- a/backend/app/Http/Requests/Api/V1/StoreWorkOrderRequest.php
++++ b/backend/app/Http/Requests/Api/V1/StoreWorkOrderRequest.php
+@@ -14,7 +14,7 @@ public function authorize(): bool
+     public function rules(): array
+     {
+         return [
+-            'order_no' => 'required|string|max:100|unique:work_orders,order_no',
++            'order_no' => 'nullable|string|max:100|unique:work_orders,order_no',   // K Garden: empty = automatic number
+             'customer_order_no' => 'nullable|string|max:100',
+             'line_id' => 'nullable|exists:lines,id',
+             'product_type_id' => 'nullable|exists:product_types,id',
+diff --git a/backend/app/Http/Requests/Web/Admin/StoreWorkOrderRequest.php b/backend/app/Http/Requests/Web/Admin/StoreWorkOrderRequest.php
+index 9836946..4284c6a 100644
+--- a/backend/app/Http/Requests/Web/Admin/StoreWorkOrderRequest.php
++++ b/backend/app/Http/Requests/Web/Admin/StoreWorkOrderRequest.php
+@@ -30,7 +30,7 @@ protected function customFieldEntityType(): string
+     public function rules(): array
+     {
+         return array_merge([
+-            'order_no' => ['required', 'string', 'max:100', 'unique:work_orders,order_no'],
++            'order_no' => ['nullable', 'string', 'max:100', 'unique:work_orders,order_no'],   // K Garden: empty = automatic number
+             'customer_order_no' => ['nullable', 'string', 'max:100'],
+             'customer_id' => ['nullable', Rule::exists('customers', 'id')->whereNull('deleted_at')],
+             'line_id' => ['nullable', 'exists:lines,id'],
+diff --git a/backend/app/Models/Batch.php b/backend/app/Models/Batch.php
+index 5bd65dc..04b7089 100644
+--- a/backend/app/Models/Batch.php
++++ b/backend/app/Models/Batch.php
+@@ -24,6 +24,16 @@ class Batch extends Model
+         'created' => \App\Events\Batch\BatchCreated::class,
+     ];
+ 
++    /** K Garden: every production run gets a document number BT-YYYY-##### (batch_number stays the per-order counter). */
++    protected static function booted(): void
++    {
++        static::creating(function (self $batch): void {
++            if (blank($batch->document_no)) {
++                $batch->document_no = \App\Support\DocumentNumber::next('batch', \App\Support\DocumentNumber::currentTenant() ?? (\App\Models\WorkOrder::withoutGlobalScopes()->whereKey($batch->work_order_id)->value('tenant_id')));
++            }
++        });
++    }
++
+     const STATUS_PENDING = 'PENDING';
+ 
+     const STATUS_IN_PROGRESS = 'IN_PROGRESS';
+@@ -143,7 +153,7 @@ public function pallets(): HasMany
+     /** Human-facing label for pickers/dropdowns, e.g. "#2 · LOT-0007". */
+     public function displayLabel(): string
+     {
+-        return '#'.$this->batch_number.($this->lot_number ? ' · '.$this->lot_number : '');
++        return ($this->document_no ?: '#'.$this->batch_number).($this->lot_number ? ' · '.$this->lot_number : '');
+     }
+ 
+     /**
+diff --git a/backend/app/Models/Issue.php b/backend/app/Models/Issue.php
+index a187d93..2193213 100644
+--- a/backend/app/Models/Issue.php
++++ b/backend/app/Models/Issue.php
+@@ -90,6 +90,10 @@ protected static function booted(): void
+         // behaviour: the type says whether it blocks. Only the Issues page
+         // decides explicitly.
+         static::creating(function (Issue $issue) {
++            // K Garden: every issue report gets a document number IS-YYYY-#####
++            if (blank($issue->document_no)) {
++                $issue->document_no = \App\Support\DocumentNumber::next('issue', \App\Support\DocumentNumber::currentTenant() ?? (\App\Models\WorkOrder::withoutGlobalScopes()->whereKey($issue->work_order_id)->value('tenant_id')));
++            }
+             if (! array_key_exists('blocks_work_order', $issue->getAttributes())) {
+                 $issue->blocks_work_order = (bool) IssueType::whereKey($issue->issue_type_id)->value('is_blocking');
+             }
+diff --git a/backend/app/Models/ScrapEntry.php b/backend/app/Models/ScrapEntry.php
+index 73d52bd..9d3bd70 100644
+--- a/backend/app/Models/ScrapEntry.php
++++ b/backend/app/Models/ScrapEntry.php
+@@ -13,6 +13,16 @@ class ScrapEntry extends Model
+     use Auditable, HasFactory;
+     use SoftDeletesWithAudit;
+ 
++    /** K Garden: every scrap report gets a document number SC-YYYY-#####. */
++    protected static function booted(): void
++    {
++        static::creating(function (self $entry): void {
++            if (blank($entry->document_no)) {
++                $entry->document_no = \App\Support\DocumentNumber::next('scrap', \App\Support\DocumentNumber::currentTenant() ?? (\App\Models\WorkOrder::withoutGlobalScopes()->whereKey($entry->work_order_id)->value('tenant_id')));
++            }
++        });
++    }
++
+     protected $fillable = [
+         'work_order_id',
+         'issue_id',
+diff --git a/backend/app/Models/WorkOrder.php b/backend/app/Models/WorkOrder.php
+index fdd5ba2..dbedd27 100644
+--- a/backend/app/Models/WorkOrder.php
++++ b/backend/app/Models/WorkOrder.php
+@@ -26,6 +26,13 @@ class WorkOrder extends Model
+      */
+     protected static function booted(): void
+     {
++        // K Garden: a work order made without a number gets the next MO-YYYY-##### (orders from ERPNext keep theirs)
++        static::creating(function (self $workOrder): void {
++            if (blank($workOrder->order_no)) {
++                $workOrder->order_no = \App\Support\DocumentNumber::next('work_order', $workOrder->tenant_id ?? \App\Support\DocumentNumber::currentTenant());
++            }
++        });
++
+         static::saving(function (self $workOrder): void {
+             if ($workOrder->exists && $workOrder->isDirty(['planned_start_at', 'planned_end_at'])
+                 && $workOrder->planned_start_at && $workOrder->planned_end_at
+diff --git a/backend/app/Services/WorkOrder/WorkOrderService.php b/backend/app/Services/WorkOrder/WorkOrderService.php
+index f5a63f9..92bc683 100644
+--- a/backend/app/Services/WorkOrder/WorkOrderService.php
++++ b/backend/app/Services/WorkOrder/WorkOrderService.php
+@@ -195,7 +195,7 @@ public function createWorkOrder(array $data): WorkOrder
+ 
+             // Create work order
+             $workOrder = WorkOrder::create([
+-                'order_no' => $data['order_no'],
++                'order_no' => $data['order_no'] ?? null,   // K Garden: empty = automatic number (WorkOrder::booted)
+                 'customer_order_no' => $data['customer_order_no'] ?? null,
+                 'customer_id' => $data['customer_id'] ?? null,
+                 'line_id' => $data['line_id'] ?? null,
+diff --git a/backend/app/Support/DocumentNumber.php b/backend/app/Support/DocumentNumber.php
+new file mode 100644
+index 0000000..8124f46
+--- /dev/null
++++ b/backend/app/Support/DocumentNumber.php
+@@ -0,0 +1,51 @@
++<?php
++
++namespace App\Support;
++
++use Illuminate\Support\Facades\DB;
++
++/**
++ * K Garden: ERPNext-style document numbers, PREFIX-YYYY-#####, counted per series, per year and per tenant.
++ *
++ * The counter row is taken in one statement (INSERT ... ON CONFLICT DO UPDATE ... RETURNING), so two tablets
++ * finishing at the same moment can never get the same number, and a new year starts again at 00001.
++ * Prefixes: config/kg_numbering.php (env KG_NUMBER_PREFIX_<SERIES>).
++ */
++class DocumentNumber
++{
++    public static function next(string $series, ?int $tenantId = null, ?\DateTimeInterface $at = null): string
++    {
++        $year = (int) ($at ? $at->format('Y') : now()->format('Y'));
++        $row = DB::selectOne(
++            'INSERT INTO document_series (tenant_key, series, year, last_number, created_at, updated_at)
++             VALUES (?, ?, ?, 1, NOW(), NOW())
++             ON CONFLICT (tenant_key, series, year)
++             DO UPDATE SET last_number = document_series.last_number + 1, updated_at = NOW()
++             RETURNING last_number',
++            [$tenantId ?? 0, $series, $year]
++        );
++
++        return self::format($series, $year, (int) $row->last_number);
++    }
++
++    public static function format(string $series, int $year, int $number): string
++    {
++        return sprintf('%s-%d-%05d', self::prefix($series), $year, $number);
++    }
++
++    public static function prefix(string $series): string
++    {
++        return (string) (config("kg_numbering.prefixes.$series") ?: strtoupper($series));
++    }
++
++    /** The tenant a new record will get (same order as HasTenant): signed-in user, else the request's tenant. */
++    public static function currentTenant(): ?int
++    {
++        if (auth()->check() && auth()->user()->tenant_id) {
++            return (int) auth()->user()->tenant_id;
++        }
++        $id = app(TenantContext::class)->id();
++
++        return $id ? (int) $id : null;
++    }
++}
+diff --git a/backend/app/Sync/ShapeRegistry.php b/backend/app/Sync/ShapeRegistry.php
+index 400f4b0..c1159fa 100644
+--- a/backend/app/Sync/ShapeRegistry.php
++++ b/backend/app/Sync/ShapeRegistry.php
+@@ -264,7 +264,7 @@ class ShapeRegistry
+         'issues_all' => [
+             'table' => 'issues',
+             'tabs' => ['alerts'],
+-            'columns' => ['id', 'work_order_id', 'issue_type_id', 'blocks_work_order', 'blocks_line', 'title', 'description', 'status', 'disposition', 'non_conforming_qty', 'root_cause', 'containment_action', 'nc_source', 'disposition_at', 'reported_by_id', 'assigned_to_id', 'reported_at', 'acknowledged_at', 'resolved_at', 'closed_at', 'material_id', 'source', 'custom_fields', 'created_at', 'updated_at'],
++            'columns' => ['id', 'document_no', 'work_order_id', 'issue_type_id', 'blocks_work_order', 'blocks_line', 'title', 'description', 'status', 'disposition', 'non_conforming_qty', 'root_cause', 'containment_action', 'nc_source', 'disposition_at', 'reported_by_id', 'assigned_to_id', 'reported_at', 'acknowledged_at', 'resolved_at', 'closed_at', 'material_id', 'source', 'custom_fields', 'created_at', 'updated_at'],
+         ],
+         'issue_actions' => [
+             'table' => 'issue_actions',
+diff --git a/backend/config/kg_numbering.php b/backend/config/kg_numbering.php
+new file mode 100644
+index 0000000..59110fb
+--- /dev/null
++++ b/backend/config/kg_numbering.php
+@@ -0,0 +1,11 @@
++<?php
++
++// K Garden: prefixes of the automatic document numbers (App\Support\DocumentNumber): PREFIX-YYYY-#####.
++return [
++    'prefixes' => [
++        'work_order' => env('KG_NUMBER_PREFIX_WORK_ORDER', 'MO'),
++        'batch' => env('KG_NUMBER_PREFIX_BATCH', 'BT'),
++        'scrap' => env('KG_NUMBER_PREFIX_SCRAP', 'SC'),
++        'issue' => env('KG_NUMBER_PREFIX_ISSUE', 'IS'),
++    ],
++];
+diff --git a/backend/database/migrations/2026_12_01_100000_create_document_series_table.php b/backend/database/migrations/2026_12_01_100000_create_document_series_table.php
+new file mode 100644
+index 0000000..38fd281
+--- /dev/null
++++ b/backend/database/migrations/2026_12_01_100000_create_document_series_table.php
+@@ -0,0 +1,27 @@
++<?php
++
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\Schema;
++
++// K Garden: counters of the automatic document numbers (App\Support\DocumentNumber).
++return new class extends Migration
++{
++    public function up(): void
++    {
++        Schema::create('document_series', function (Blueprint $table) {
++            $table->id();
++            $table->unsignedBigInteger('tenant_key')->default(0);   // 0 = no tenant (single-tenant install)
++            $table->string('series', 30);
++            $table->unsignedSmallInteger('year');
++            $table->unsignedInteger('last_number')->default(0);
++            $table->timestamps();
++            $table->unique(['tenant_key', 'series', 'year']);
++        });
++    }
++
++    public function down(): void
++    {
++        Schema::dropIfExists('document_series');
++    }
++};
+diff --git a/backend/database/migrations/2026_12_01_100001_add_document_no_to_batches_scrap_entries_issues.php b/backend/database/migrations/2026_12_01_100001_add_document_no_to_batches_scrap_entries_issues.php
+new file mode 100644
+index 0000000..fc17aac
+--- /dev/null
++++ b/backend/database/migrations/2026_12_01_100001_add_document_no_to_batches_scrap_entries_issues.php
+@@ -0,0 +1,46 @@
++<?php
++
++use App\Support\DocumentNumber;
++use Illuminate\Database\Migrations\Migration;
++use Illuminate\Database\Schema\Blueprint;
++use Illuminate\Support\Facades\DB;
++use Illuminate\Support\Facades\Schema;
++
++// K Garden: document numbers for production runs (BT-), scrap reports (SC-) and issue reports (IS-), PREFIX-YYYY-#####
++// (App\Support\DocumentNumber; new rows get theirs in the models' creating hooks). Rows that already exist are
++// numbered here in the order they were made, per year of creation.
++return new class extends Migration
++{
++    private const TABLES = ['batches' => 'batch', 'scrap_entries' => 'scrap', 'issues' => 'issue'];
++
++    public function up(): void
++    {
++        foreach (self::TABLES as $table => $series) {
++            Schema::table($table, function (Blueprint $t) {
++                $t->string('document_no', 30)->nullable();
++                $t->unique('document_no');
++            });
++            DB::table($table)
++                ->leftJoin('work_orders', 'work_orders.id', '=', "$table.work_order_id")
++                ->orderBy("$table.created_at")->orderBy("$table.id")
++                ->select("$table.id", "$table.created_at", 'work_orders.tenant_id')
++                ->get()
++                ->each(function ($row) use ($table, $series) {
++                    $at = $row->created_at ? new \DateTimeImmutable($row->created_at) : now();
++                    DB::table($table)->where('id', $row->id)
++                        ->update(['document_no' => DocumentNumber::next($series, $row->tenant_id, $at)]);
++                });
++        }
++    }
++
++    public function down(): void
++    {
++        foreach (array_keys(self::TABLES) as $table) {
++            Schema::table($table, function (Blueprint $t) use ($table) {
++                $t->dropUnique("{$table}_document_no_unique");
++                $t->dropColumn('document_no');
++            });
++        }
++        DB::table('document_series')->whereIn('series', array_values(self::TABLES))->delete();
++    }
++};
+diff --git a/backend/lang/th.json b/backend/lang/th.json
+index 7cf4345..2204d51 100644
+--- a/backend/lang/th.json
++++ b/backend/lang/th.json
+@@ -72,6 +72,7 @@
+     "At rate": "ตามอัตรา",
+     "Attach": "แนบ",
+     "Auto-generate LOT number": "สร้างเลข LOT อัตโนมัติ",
++    "Automatic (leave empty)": "อัตโนมัติ (เว้นว่างไว้)",
+     "Availability": "ความพร้อมใช้งาน",
+     "Availability × Performance × Quality": "ความพร้อมใช้งาน × ประสิทธิภาพ × คุณภาพ",
+     "Availability — share of planned time the line actually ran (lost to breakdowns, waiting, changeovers).": "ความพร้อมใช้งาน — สัดส่วนของเวลาตามแผนที่ไลน์ผลิตเดินจริง (เสียไปกับเครื่องเสีย การรอ การเปลี่ยนรุ่น)",
+@@ -194,6 +195,7 @@
+     "Disposition": "ผลการตัดสิน",
+     "Disposition applied.": "บันทึกผลการตัดสินแล้ว",
+     "Disposition notes": "หมายเหตุการตัดสิน",
++    "Doc No": "เลขที่เอกสาร",
+     "Document": "เอกสาร",
+     "Document type": "ประเภทเอกสาร",
+     "Don't have an account?": "ยังไม่มีบัญชี?",
+diff --git a/backend/resources/js/Pages/admin/work-orders/Show.jsx b/backend/resources/js/Pages/admin/work-orders/Show.jsx
+index 3251ef9..6f9d358 100644
+--- a/backend/resources/js/Pages/admin/work-orders/Show.jsx
++++ b/backend/resources/js/Pages/admin/work-orders/Show.jsx
+@@ -571,7 +571,7 @@ function BatchRow({ batch, defaultOpen, orderStatus }) {
+                 className="flex cursor-pointer items-center gap-3 px-[22px] py-3 transition-colors hover:bg-om-bg"
+             >
+                 <span className="font-mono text-[13px] font-semibold text-om-ink">
+-                    {__('Batch #:number', { number: batch.batch_number })}
++                    {batch.document_no ?? __('Batch #:number', { number: batch.batch_number })}
+                 </span>
+                 <StatusBadge size="sm" tone={badge.tone} icon={badge.icon} label={__(batch.status)} />
+                 <span className="font-mono text-[12px] text-om-muted">
+diff --git a/backend/resources/js/Pages/admin/work-orders/StopProductionModal.jsx b/backend/resources/js/Pages/admin/work-orders/StopProductionModal.jsx
+index c158b2d..bd5c960 100644
+--- a/backend/resources/js/Pages/admin/work-orders/StopProductionModal.jsx
++++ b/backend/resources/js/Pages/admin/work-orders/StopProductionModal.jsx
+@@ -84,7 +84,7 @@ export default function StopProductionModal({ workOrder, options, onClose }) {
+                                 <option value="">{__('None')}</option>
+                                 {openBatches.map((b) => (
+                                     <option key={b.id} value={b.id}>
+-                                        {__('Batch #:no', { no: b.batch_number })} — {b.status}
++                                        {b.document_no ?? __('Batch #:no', { no: b.batch_number })} — {b.status}
+                                     </option>
+                                 ))}
+                             </select>
+diff --git a/backend/resources/js/Pages/admin/work-orders/fields.js b/backend/resources/js/Pages/admin/work-orders/fields.js
+index 3a09e56..3a0c80b 100644
+--- a/backend/resources/js/Pages/admin/work-orders/fields.js
++++ b/backend/resources/js/Pages/admin/work-orders/fields.js
+@@ -67,7 +67,9 @@ function bomLabel(t) {
+ 
+ export function woFields(lines, productTypes, { withStatus = false, customers = [], bomTemplates = [], bomLocked = false, productRevisions = [] } = {}) {
+     const fields = [
+-        { name: 'order_no', label: __('Order No'), required: true },
++        // K Garden: on a new order the number may stay empty: OpenMES gives the next MO-YYYY-#####
++        withStatus ? { name: 'order_no', label: __('Order No'), required: true }
++                   : { name: 'order_no', label: __('Order No'), placeholder: __('Automatic (leave empty)') },
+         { name: 'customer_order_no', label: __('Customer Order No') },
+         {
+             name: 'customer_id', label: __('Customer'), type: 'select',
+diff --git a/backend/resources/js/Pages/operator/Queue.jsx b/backend/resources/js/Pages/operator/Queue.jsx
+index f738c22..fd19442 100644
+--- a/backend/resources/js/Pages/operator/Queue.jsx
++++ b/backend/resources/js/Pages/operator/Queue.jsx
+@@ -933,7 +933,7 @@ export default function Queue() {
+                                             </div>
+                                         )}
+                                         <div className="mt-1 font-mono text-[10px] uppercase tracking-[0.06em] text-om-faint">
+-                                            {__("Qty")}: {wo.planned_qty} &middot; {__("Batch")} #{currentBatch?.batch_number}
++                                            {__("Qty")}: {wo.planned_qty} &middot; {currentBatch?.document_no ?? `${__("Batch")} #${currentBatch?.batch_number ?? ""}`}
+                                         </div>
+                                     </Link>
+                                 );
+diff --git a/backend/resources/js/Pages/operator/WorkOrderDetail.jsx b/backend/resources/js/Pages/operator/WorkOrderDetail.jsx
+index 66e1b53..9441f23 100644
+--- a/backend/resources/js/Pages/operator/WorkOrderDetail.jsx
++++ b/backend/resources/js/Pages/operator/WorkOrderDetail.jsx
+@@ -753,7 +753,7 @@ function BatchCard({ batch, defaultOpen, labelTemplates = [], stepPhotos = {}, s
+                 >
+                     <div className="flex items-center gap-4">
+                         <h3 className="text-[16px] font-semibold tracking-[-0.01em] text-om-ink">
+-                            {__('Batch')} #{batch.batch_number}
++                            {batch.document_no ?? `${__('Batch')} #${batch.batch_number}`}
+                         </h3>
+                         <StatusPill status={pillStatus(batch.status)} label={statusLabel(batch.status)} />
+                         <span className="font-mono text-[13px] text-om-muted">
+@@ -1897,7 +1897,7 @@ function CreateBatchModal({ workOrder, workstations, defaultWorkstationId, onClo
+         target_qty: String(remaining),
+         workstation_id: defaultWorkstationId ? String(defaultWorkstationId) : (workstations.length === 1 ? String(workstations[0].id) : ''),
+         lot_number: '',
+-        auto_lot: false,
++        auto_lot: true,   // K Garden: LOT numbers automatic by default
+     });
+ 
+     const submit = (e) => {
+@@ -2568,6 +2568,7 @@ export default function WorkOrderDetail() {
+                                                 </span>
+                                                 <StatusPill status={issuePillStatus(issue.status)} label={issue.status} />
+                                             </div>
++                                            {issue.document_no && <p className="font-mono text-[11px] text-om-faint">{issue.document_no}</p>}
+                                             <p className="text-sm font-medium text-om-ink">{issue.title}</p>
+                                             {issue.description && (
+                                                 <p className="text-xs text-om-muted mt-1">
+@@ -2629,7 +2630,7 @@ export default function WorkOrderDetail() {
+                                     {scrapEntries.slice(0, 5).map((entry) => (
+                                         <div key={entry.id} className="p-3 rounded-om-sm bg-om-panel border border-om-line2">
+                                             <div className="flex items-center justify-between mb-1">
+-                                                <span className="font-mono text-[13px] font-medium text-om-ink">{fmtQty(entry.quantity)}</span>
++                                                <span className="font-mono text-[13px] font-medium text-om-ink">{entry.document_no ? `${entry.document_no} · ` : ''}{fmtQty(entry.quantity)}</span>
+                                                 <span className="font-mono text-[11px] text-om-muted">
+                                                     {entry.reported_at ? new Date(entry.reported_at).toLocaleString() : ''}
+                                                 </span>
+diff --git a/backend/resources/js/Pages/shared/issues/Index.jsx b/backend/resources/js/Pages/shared/issues/Index.jsx
+index 705af7e..404c3d2 100644
+--- a/backend/resources/js/Pages/shared/issues/Index.jsx
++++ b/backend/resources/js/Pages/shared/issues/Index.jsx
+@@ -95,6 +95,7 @@ export default function IssuesIndex() {
+     const focusFilter = useCallback((r) => Number(r.id) === focusId, [focusId]);
+ 
+     const columns = [
++        { key: 'document_no', label: __('Doc No'), className: 'font-mono text-om-muted', filter: 'text', value: (r) => r.document_no ?? '', render: (r) => r.document_no ?? '—' },
+         { key: 'title', label: __('Issue'), className: 'font-medium text-om-ink', filter: 'text' },
+         { key: 'type', label: __('Type'), className: 'text-om-muted', value: (r) => issueTypeNames[r.issue_type_id] ?? '—', render: (r) => issueTypeNames[r.issue_type_id] ?? '—' },
+         { key: 'wo', label: __('Work Order'), className: 'text-om-muted', value: (r) => workOrderNos[r.work_order_id] ?? '—', render: (r) => workOrderNos[r.work_order_id] ?? '—' },
+diff --git a/backend/resources/js/Pages/supervisor/work-orders/Show.jsx b/backend/resources/js/Pages/supervisor/work-orders/Show.jsx
+index ca3b98d..8e38396 100644
+--- a/backend/resources/js/Pages/supervisor/work-orders/Show.jsx
++++ b/backend/resources/js/Pages/supervisor/work-orders/Show.jsx
+@@ -98,7 +98,7 @@ function BatchRow({ batch, processSnapshot, workstationTypeNames = {}, onAssign
+                 onClick={() => setOpen((o) => !o)}
+             >
+                 <div className="flex items-center gap-3">
+-                    <span className="font-semibold text-om-ink">Batch #{batch.batch_number}</span>
++                    <span className="font-semibold text-om-ink">{batch.document_no ?? `${__('Batch')} #${batch.batch_number}`}</span>
+                     <StatusPill
+                         status={BATCH_PILL_STATUS[batch.status] ?? 'pending'}
+                         label={batch.status.replace('_', ' ')}

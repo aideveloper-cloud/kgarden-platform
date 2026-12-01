@@ -1,0 +1,311 @@
+diff --git a/backend/app/Http/Controllers/Web/AuthController.php b/backend/app/Http/Controllers/Web/AuthController.php
+index c97a240..9493806 100644
+--- a/backend/app/Http/Controllers/Web/AuthController.php
++++ b/backend/app/Http/Controllers/Web/AuthController.php
+@@ -21,8 +21,13 @@ public function __construct(
+     /**
+      * Show the login form.
+      */
+-    public function showLoginForm()
++    public function showLoginForm(Request $request)
+     {
++        // K Garden: one sign-in page for every app (Keycloak); ?local=1 = password form for KG_LOCAL_LOGIN_USERS
++        if (KeycloakController::enabled() && ! $request->boolean('local')) {
++            return redirect()->route('login.keycloak');
++        }
++
+         $pinEnabled = json_decode(
+             DB::table('system_settings')->where('key', 'pin_login_enabled')->value('value') ?? 'false',
+             true
+@@ -54,6 +59,12 @@ public function login(Request $request)
+             'username' => 'required|string',
+             'password' => 'required|string',
+         ]);
++        if (! KeycloakController::localLoginAllowed($request->input('username'))) {
++            \Illuminate\Support\Facades\Log::info('K Garden sign-in refused: password sign-in is off for this account', ['username' => $request->input('username')]);
++            throw ValidationException::withMessages([
++                'username' => [__('Password sign-in is turned off: please sign in with your employee code.')],
++            ]);
++        }
+ 
+         // Attempt authentication
+         if (! Auth::attempt([
+@@ -109,6 +120,12 @@ public function loginWithPin(\App\Http\Requests\PinLoginRequest $request)
+             ]);
+         }
+ 
++        if (! KeycloakController::localLoginAllowed($request->input('username'))) {
++            throw ValidationException::withMessages([
++                'pin' => [__('Password sign-in is turned off: please sign in with your employee code.')],
++            ]);
++        }
++
+         $user = User::where('username', $request->input('username'))->first();
+ 
+         if (! $user || empty($user->pin) || ! Hash::check($request->input('pin'), $user->pin)) {
+@@ -181,11 +198,19 @@ public function changePassword(Request $request)
+      */
+     public function logout(Request $request)
+     {
++        // K Garden: a Keycloak sign-in also ends the Keycloak session (next person must enter a password)
++        $keycloakLogout = KeycloakController::logoutUrl($request->session()->get('kg_oidc_id_token'));
+         Auth::logout();
+ 
+         $request->session()->invalidate();
+         $request->session()->regenerateToken();
+ 
++        if ($keycloakLogout) {
++            \Illuminate\Support\Facades\Log::info('K Garden sign-out: Keycloak session ended');
++
++            return \Inertia\Inertia::location($keycloakLogout);
++        }
++
+         return redirect()->route('login')
+             ->with('success', __('You have been logged out successfully.'));
+     }
+@@ -199,6 +224,12 @@ public function logout(Request $request)
+      * opened the dashboard after signing in. The onboarding wizard still
+      * comes first for an admin, since nothing else works before it is done.
+      */
++    /** After a Keycloak sign-in: the same landing as a password sign-in. */
++    public function afterSignIn()
++    {
++        return $this->redirectToDashboard();
++    }
++
+     protected function redirectToDashboard()
+     {
+         $user = auth()->user();
+@@ -207,6 +238,14 @@ protected function redirectToDashboard()
+             return redirect()->route('onboarding.index');
+         }
+ 
++        // K Garden: a page remembered from before sign-in (url.intended) only when this person's role may open
++        // it - a shared tablet or an old tab may remember an admin page, and an operator then landed on 403.
++        $intended = (string) parse_url((string) session('url.intended', ''), PHP_URL_PATH);
++        if (($intended !== '' && str_starts_with($intended, '/admin') && ! $user->hasRole('Admin'))
++            || ($intended !== '' && str_starts_with($intended, '/supervisor') && ! $user->hasAnyRole(['Admin', 'Supervisor']))) {
++            session()->forget('url.intended');
++        }
++
+         return redirect()->intended($this->dashboardUrl($user));
+     }
+ 
+diff --git a/backend/app/Http/Controllers/Web/KeycloakController.php b/backend/app/Http/Controllers/Web/KeycloakController.php
+new file mode 100644
+index 0000000..8b32780
+--- /dev/null
++++ b/backend/app/Http/Controllers/Web/KeycloakController.php
+@@ -0,0 +1,179 @@
++<?php
++
++namespace App\Http\Controllers\Web;
++
++use App\Http\Controllers\Controller;
++use App\Models\User;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\Auth;
++use Illuminate\Support\Facades\Http;
++use Illuminate\Support\Facades\Log;
++use Illuminate\Support\Str;
++
++/**
++ * K Garden: sign in through the company Keycloak (employee code + password), the one sign-in page of every
++ * K Garden app. Keycloak's per-team gate decides who may open OpenMES; OpenMES matches the person to an
++ * existing account by username = employee code (else by email, only when Keycloak says it is verified)
++ * and never creates accounts (the ERPNext access sync does). Password sign-in stays for the accounts in
++ * KG_LOCAL_LOGIN_USERS (admin, service accounts) through /login?local=1.
++ *
++ * Settings (config/services.php 'keycloak'): KEYCLOAK_ISSUER (browser address of the realm),
++ * KEYCLOAK_INTERNAL_ISSUER (the same realm as this server reaches it), KEYCLOAK_CLIENT_ID,
++ * KEYCLOAK_CLIENT_SECRET, KEYCLOAK_PROMPT (default "login": shared shop-floor tablets always ask for the
++ * password), KG_LOCAL_LOGIN_USERS.
++ */
++class KeycloakController extends Controller
++{
++    public static function enabled(): bool
++    {
++        return (bool) config('services.keycloak.issuer') && (bool) config('services.keycloak.client_id');
++    }
++
++    public static function localLoginAllowed(?string $username): bool
++    {
++        if (! self::enabled()) {
++            return true;
++        }
++        $allowed = array_filter(array_map('trim', explode(',', (string) config('services.keycloak.local_users'))));
++
++        return $username !== null && in_array(Str::lower($username), array_map([Str::class, 'lower'], $allowed), true);
++    }
++
++    /** Start the sign-in: to Keycloak with state + nonce kept in this session. */
++    public function redirect(Request $request)
++    {
++        $state = Str::random(40);
++        $nonce = Str::random(40);
++        // a few pending sign-ins per session (two tabs), each usable once for 10 minutes
++        $pending = collect($request->session()->get('kg_oidc_pending', []))
++            ->filter(fn ($p) => ($p['at'] ?? 0) > time() - 600)
++            ->take(-4)
++            ->put($state, ['nonce' => $nonce, 'at' => time()])
++            ->all();
++        $request->session()->put('kg_oidc_pending', $pending);
++
++        $query = [
++            'client_id' => config('services.keycloak.client_id'),
++            'redirect_uri' => route('login.keycloak.callback'),
++            'response_type' => 'code',
++            'scope' => 'openid profile email',
++            'state' => $state,
++            'nonce' => $nonce,
++            'ui_locales' => 'th',
++        ];
++        if ($prompt = config('services.keycloak.prompt')) {
++            $query['prompt'] = $prompt;
++        }
++
++        return redirect()->away(rtrim(config('services.keycloak.issuer'), '/').'/protocol/openid-connect/auth?'.http_build_query($query));
++    }
++
++    /** Keycloak sends the person back here with a one-time code. */
++    public function callback(Request $request)
++    {
++        if ($request->filled('error')) {
++            // e.g. the team gate refused the person (access_denied): Keycloak already showed why
++            Log::info('K Garden sign-in refused by Keycloak', ['error' => $request->query('error')]);
++
++            return $this->page('เข้าสู่ระบบไม่สำเร็จ', 'รหัสพนักงานนี้ไม่มีสิทธิ์เข้าระบบผลิต หรือการเข้าสู่ระบบถูกยกเลิก', 403);
++        }
++        $pending = $request->session()->get('kg_oidc_pending', []);
++        $state = (string) $request->query('state');
++        $entry = $pending[$state] ?? null;
++        if (! $entry || ($entry['at'] ?? 0) < time() - 600) {
++            // a sign-in this session does not know (it expired, or another browser started it): start again once
++            if (! $request->session()->pull('kg_oidc_retried')) {
++                $request->session()->put('kg_oidc_retried', true);
++
++                return redirect()->route('login.keycloak');
++            }
++            Log::info('K Garden sign-in: unknown or expired sign-in');
++
++            return $this->page('การเข้าสู่ระบบหมดเวลา', 'หน้าเข้าสู่ระบบเปิดค้างไว้นานเกินไป กรุณาเข้าสู่ระบบอีกครั้ง', 400);
++        }
++        unset($pending[$state]);
++        $request->session()->put('kg_oidc_pending', $pending);
++        $request->session()->forget('kg_oidc_retried');
++
++        $base = rtrim(config('services.keycloak.internal_issuer') ?: config('services.keycloak.issuer'), '/');
++        $token = Http::asForm()->timeout(15)->post($base.'/protocol/openid-connect/token', [
++            'grant_type' => 'authorization_code',
++            'code' => (string) $request->query('code'),
++            'redirect_uri' => route('login.keycloak.callback'),
++            'client_id' => config('services.keycloak.client_id'),
++            'client_secret' => config('services.keycloak.client_secret'),
++        ]);
++        if (! $token->successful()) {
++            Log::warning('K Garden sign-in: code exchange failed', ['status' => $token->status()]);
++
++            return $this->page('เข้าสู่ระบบไม่สำเร็จ', 'กรุณาเข้าสู่ระบบอีกครั้ง', 400);
++        }
++        $idToken = (string) $token->json('id_token');
++        $claims = self::payload($idToken);
++        if (($claims['nonce'] ?? null) !== $entry['nonce']) {
++            Log::warning('K Garden sign-in: nonce mismatch');
++
++            return $this->page('เข้าสู่ระบบไม่สำเร็จ', 'กรุณาเข้าสู่ระบบอีกครั้ง', 400);
++        }
++        // The id_token came straight from Keycloak's token endpoint (back channel, client secret), so its claims
++        // are the person; no userinfo call (behind KEYCLOAK_INTERNAL_ISSUER the token's issuer differs and
++        // Keycloak would refuse it).
++        $person = $claims;
++        $code = Str::lower((string) ($person['preferred_username'] ?? ''));
++
++        $user = $code !== '' ? User::whereRaw('lower(username) = ?', [$code])->first() : null;
++        if (! $user && ! empty($person['email']) && ($person['email_verified'] ?? false) === true) {
++            $user = User::whereRaw('lower(email) = ?', [Str::lower($person['email'])])->first();
++        }
++        if (! $user) {
++            Log::info('K Garden sign-in refused: no OpenMES account', ['employee_code' => $code]);
++
++            return $this->page('ยังไม่มีบัญชีในระบบผลิต', 'รหัสพนักงาน '.e($code).' ยังไม่มีบัญชีใน OpenMES กรุณาติดต่อผู้ดูแลระบบ', 403);
++        }
++
++        Auth::login($user, false);
++        $request->session()->regenerate();
++        $request->session()->put('kg_oidc_id_token', $idToken);
++        $user->update(['last_login_at' => now()]);
++        Log::info('K Garden sign-in through Keycloak', ['user' => $user->username]);
++
++        return app(AuthController::class)->afterSignIn();
++    }
++
++    /** Where sign-out goes when the person signed in through Keycloak: end that session too. */
++    public static function logoutUrl(?string $idToken): ?string
++    {
++        if (! self::enabled() || ! $idToken) {
++            return null;
++        }
++
++        return rtrim(config('services.keycloak.issuer'), '/').'/protocol/openid-connect/logout?'.http_build_query([
++            'id_token_hint' => $idToken,
++            'post_logout_redirect_uri' => route('login'),
++        ]);
++    }
++
++    private static function payload(string $jwt): array
++    {
++        $parts = explode('.', $jwt);
++        if (count($parts) < 2) {
++            return [];
++        }
++        $json = base64_decode(strtr($parts[1], '-_', '+/'), true);
++
++        return is_string($json) ? (json_decode($json, true) ?: []) : [];
++    }
++
++    private function page(string $title, string $message, int $status)
++    {
++        $retry = e(route('login.keycloak'));
++        $html = '<!doctype html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
++            .'<title>'.e($title).'</title><style>body{font-family:Sarabun,"Noto Sans Thai",system-ui,sans-serif;background:#f7f7f5;color:#1f2421;'
++            .'display:grid;place-items:center;min-height:100vh;margin:0}main{background:#fff;border:1px solid #e4e6e3;border-radius:14px;'
++            .'padding:28px 32px;max-width:420px;text-align:center}a{display:inline-block;margin-top:16px;background:#15803d;color:#fff;'
++            .'padding:10px 18px;border-radius:8px;text-decoration:none}</style></head><body><main><h1 style="font-size:20px">'.e($title)
++            .'</h1><p>'.$message.'</p><a href="'.$retry.'">เข้าสู่ระบบด้วยรหัสพนักงาน</a></main></body></html>';
++
++        return response($html, $status);
++    }
++}
+diff --git a/backend/config/services.php b/backend/config/services.php
+index 6a90eb8..212b1e6 100644
+--- a/backend/config/services.php
++++ b/backend/config/services.php
+@@ -35,4 +35,14 @@
+         ],
+     ],
+ 
++    // K Garden: sign-in through the company Keycloak (App\Http\Controllers\Web\KeycloakController)
++    'keycloak' => [
++        'issuer' => env('KEYCLOAK_ISSUER'),
++        'internal_issuer' => env('KEYCLOAK_INTERNAL_ISSUER'),
++        'client_id' => env('KEYCLOAK_CLIENT_ID'),
++        'client_secret' => env('KEYCLOAK_CLIENT_SECRET'),
++        'prompt' => env('KEYCLOAK_PROMPT', 'login'),
++        'local_users' => env('KG_LOCAL_LOGIN_USERS', 'admin'),
++    ],
++
+ ];
+diff --git a/backend/routes/web.php b/backend/routes/web.php
+index bf8b338..4b5e0a9 100644
+--- a/backend/routes/web.php
++++ b/backend/routes/web.php
+@@ -159,6 +159,9 @@ function registerImportRoutes(): void
+ // Guest routes (unauthenticated)
+ Route::middleware('guest')->group(function () {
+     Route::get('/login', [AuthController::class, 'showLoginForm'])->name('login');
++    // K Garden: sign in through Keycloak
++    Route::get('/login/keycloak', [\App\Http\Controllers\Web\KeycloakController::class, 'redirect'])->name('login.keycloak');
++    Route::get('/login/keycloak/callback', [\App\Http\Controllers\Web\KeycloakController::class, 'callback'])->name('login.keycloak.callback')->middleware('throttle:30,1');
+     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
+     Route::post('/login/pin', [AuthController::class, 'loginWithPin'])->name('login.pin')->middleware('throttle:5,1');
+     Route::get('/register', [RegisterController::class, 'show'])->name('register');

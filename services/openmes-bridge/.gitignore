@@ -1,0 +1,3 @@
+openmes-bridge-state.json
+*.tmp
+__pycache__/
