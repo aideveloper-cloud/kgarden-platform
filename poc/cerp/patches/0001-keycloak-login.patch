@@ -1,0 +1,901 @@
+diff --git a/backend/app/config.py b/backend/app/config.py
+index c856553c0..b7c895096 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -494,6 +494,17 @@ class Settings(BaseSettings):
+     # Groups are read from the userinfo "groups" claim (Keycloak sends this when
+     # the groups client scope is included). First matching group wins.
+     oidc_group_role_map: str = ""
++    # K Garden (Keycloak): the issuer as THIS server reaches it when browsers use another address
++    # (containers: the browser's kc.localhost is not the server's). Server-side calls (discovery, token,
++    # keys) go here; browser addresses stay on oidc_issuer_url. Empty = same as oidc_issuer_url.
++    oidc_internal_issuer_url: str = ""
++    # Keycloak ``prompt``: "" uses the K Garden sign-in the person already has; "login" asks every time
++    # (shared tablets).
++    oidc_prompt: str = ""
++    # K Garden: an OIDC sign-in is matched to an EXISTING account by employee code (the Keycloak user
++    # name, claim kg_employee_code / preferred_username), never by email and never auto-created: accounts
++    # come from the K Garden access sync. The login page then goes straight to the K Garden sign-in.
++    oidc_match_employee_code: bool = False
+     # Default role handed to users who self-register after the very first
+     # (bootstrap) user. ``viewer`` is the safe default - read-only across
+     # the app. Can be raised to ``editor`` or ``manager`` for trusted
+@@ -522,15 +533,15 @@ class Settings(BaseSettings):
+     # registration can set ``OE_REGISTRATION_MODE=open`` in their .env.
+     registration_mode: Literal["open", "email-verify", "admin-approve", "closed"] = "admin-approve"
+ 
+-    # Thai edition (KGF-Construction): staff sign in with their employee ID
+-    # (รหัสพนักงาน) only. The login form refuses an email address, the admin
+-    # must give every new account an employee ID, and self-registration is
+-    # off, bootstrap included; the first administrator comes from
+-    # ``openconstructionerp create-admin``. ``false`` restores upstream
+-    # behaviour (email or employee ID, registration per registration_mode).
+-    # Env: ``OE_LOGIN_EMPLOYEE_CODE_ONLY`` / ``LOGIN_EMPLOYEE_CODE_ONLY``.
+-    login_employee_code_only: bool = True
+-
++    # Thai edition (KGF-Construction): staff sign in with their employee ID
++    # (รหัสพนักงาน) only. The login form refuses an email address, the admin
++    # must give every new account an employee ID, and self-registration is
++    # off, bootstrap included; the first administrator comes from
++    # ``openconstructionerp create-admin``. ``false`` restores upstream
++    # behaviour (email or employee ID, registration per registration_mode).
++    # Env: ``OE_LOGIN_EMPLOYEE_CODE_ONLY`` / ``LOGIN_EMPLOYEE_CODE_ONLY``.
++    login_employee_code_only: bool = True
++
+     # Who may verify a punch item. ``different_user`` (default) is the
+     # four-eyes rule: the verifier must hold ``punchlist.verify`` and must not
+     # be the person who resolved the item, so an item has to be resolved
+diff --git a/backend/app/modules/users/kgarden_access.py b/backend/app/modules/users/kgarden_access.py
+index 929862778..550f154c2 100644
+--- a/backend/app/modules/users/kgarden_access.py
++++ b/backend/app/modules/users/kgarden_access.py
+@@ -253,7 +253,7 @@ async def watch_access(every_seconds: float) -> None:
+ _task: asyncio.Task | None = None
+ 
+ 
+-def setup_problem(oidc_enabled: bool, env_file: dict[str, str | None]) -> str | None:
++def setup_problem(oidc_enabled: bool, env_file: dict[str, str | None], keycloak: bool = False) -> str | None:
+     """Why central access would not work as set up, or None when it is fine.
+ 
+     The rest of the app reads ``backend/.env`` itself, but this module reads the process
+@@ -275,7 +275,9 @@ def setup_problem(oidc_enabled: bool, env_file: dict[str, str | None]) -> str |
+                 "does not end their sessions here"
+             )
+         return None
+-    if not os.environ.get("KGARDEN_ACCESS_API_KEY"):
++    # K Garden through Keycloak (OIDC_MATCH_EMPLOYEE_CODE): the access sync switches accounts off and
++    # changes roles here itself, so the ERPNext poller is not needed.
++    if not keycloak and not os.environ.get("KGARDEN_ACCESS_API_KEY"):
+         return (
+             "KGARDEN_ACCESS_API_KEY is not set: access removed or changed in ERPNext will not end "
+             "sessions here until the person signs in again"
+@@ -291,7 +293,8 @@ def _warn_on_setup_problem() -> None:
+     env_file: dict[str, str | None] = {}
+     for path in _find_env_file():
+         env_file = {**dotenv_values(path), **env_file}  # backend/.env wins, as in Settings
+-    problem = setup_problem(bool(get_settings().oidc_enabled), env_file)
++    settings = get_settings()
++    problem = setup_problem(bool(settings.oidc_enabled), env_file, bool(settings.oidc_match_employee_code))
+     if problem:
+         logger.warning("K Garden access: %s", problem)
+ 
+diff --git a/backend/app/modules/users/router.py b/backend/app/modules/users/router.py
+index 071c73917..fc5879655 100644
+--- a/backend/app/modules/users/router.py
++++ b/backend/app/modules/users/router.py
+@@ -34,6 +34,7 @@ Endpoints:
+     PATCH /{id}                 - Update user (admin only)
+ """
+ 
++import logging
+ import uuid
+ from typing import Any, Literal
+ 
+@@ -52,7 +53,7 @@ from app.dependencies import (
+     SettingsDep,
+ )
+ from app.modules.users.schemas import (
+-    AdminPasswordReset,
++    AdminPasswordReset,
+     AdminUserCreate,
+     APIKeyCreate,
+     APIKeyCreatedResponse,
+@@ -185,6 +186,8 @@ class TourStatePayload(BaseModel):
+     tours: dict[str, TourStateEntry]
+ 
+ 
++logger = logging.getLogger(__name__)
++
+ router = APIRouter(tags=["users"])
+ 
+ 
+@@ -435,6 +438,38 @@ async def refresh(
+ # ── OIDC / Keycloak authentication ─────────────────────────────────────────
+ 
+ 
++def _oidc_url(url: str, *, for_server: bool) -> str:
++    """Move a provider address between the browser's issuer and the server's internal one.
++
++    K Garden runs Keycloak at an address browsers use (``oidc_issuer_url``) that a container may not
++    reach; ``oidc_internal_issuer_url`` is the same Keycloak as this server reaches it. Keycloak may
++    answer discovery with either host, so both directions are mapped.
++    """
++    from app.config import get_settings
++
++    s = get_settings()
++    public = s.oidc_issuer_url.rstrip("/")
++    internal = (s.oidc_internal_issuer_url or "").rstrip("/")
++    if not url or not internal or internal == public:
++        return url
++    if for_server and url.startswith(public):
++        return internal + url[len(public) :]
++    if not for_server and url.startswith(internal):
++        return public + url[len(internal) :]
++    return url
++
++
++async def _oidc_discovery(client) -> dict:
++    from app.config import get_settings
++
++    s = get_settings()
++    base = (s.oidc_internal_issuer_url or s.oidc_issuer_url).rstrip("/")
++    resp = await client.get(f"{base}/.well-known/openid-configuration")
++    if resp.status_code != 200:
++        raise HTTPException(status_code=502, detail="Could not reach OIDC provider.")
++    return resp.json()
++
++
+ @router.get("/auth/oidc/config/")
+ async def oidc_config() -> dict:
+     """Return OIDC configuration for the frontend login page.
+@@ -450,24 +485,64 @@ async def oidc_config() -> dict:
+     # The provider's authorization endpoint from its discovery document, so the login page works
+     # with any OIDC provider (ERPNext / K Garden core, Keycloak, ...), not only Keycloak's path.
+     authorization_endpoint = ""
++    end_session_endpoint = ""
+     import httpx
+ 
+     try:
+         async with httpx.AsyncClient(timeout=5) as client:
+-            disc = await client.get(f"{s.oidc_issuer_url.rstrip('/')}/.well-known/openid-configuration")
+-            if disc.status_code == 200:
+-                authorization_endpoint = disc.json().get("authorization_endpoint", "")
+-    except httpx.HTTPError:
++            disc = await _oidc_discovery(client)
++            authorization_endpoint = _oidc_url(disc.get("authorization_endpoint", ""), for_server=False)
++            end_session_endpoint = _oidc_url(disc.get("end_session_endpoint", ""), for_server=False)
++    except (httpx.HTTPError, HTTPException, ValueError):
+         pass
+     return {
+         "enabled": True,
+         "issuer_url": s.oidc_issuer_url,
+         "authorization_endpoint": authorization_endpoint,
++        "end_session_endpoint": end_session_endpoint,
+         "client_id": s.oidc_client_id,
+         "scopes": s.oidc_scopes,
++        "prompt": s.oidc_prompt,
++        # K Garden: the login page goes straight to the K Garden sign-in (password only via ?local=1)
++        "kgarden": bool(s.oidc_match_employee_code),
+     }
+ 
+ 
++async def _verified_id_token(client, disc: dict, tokens: dict, nonce: str) -> dict:
++    """The id_token's claims, signature checked with the provider's keys, issuer, audience and nonce."""
++    from jose import JWTError, jwt
++
++    from app.config import get_settings
++
++    s = get_settings()
++    raw = tokens.get("id_token") or ""
++    if not raw:
++        raise HTTPException(status_code=401, detail="OIDC provider returned no id_token.")
++    keys = await client.get(_oidc_url(disc["jwks_uri"], for_server=True))
++    if keys.status_code != 200:
++        raise HTTPException(status_code=502, detail="Could not read the OIDC provider's keys.")
++    issuers = {s.oidc_issuer_url.rstrip("/"), str(disc.get("issuer", "")).rstrip("/")}
++    claims: dict | None = None
++    for issuer in issuers:
++        try:
++            claims = jwt.decode(
++                raw,
++                keys.json(),
++                algorithms=["RS256", "ES256", "PS256"],
++                audience=s.oidc_client_id,
++                issuer=issuer,
++                access_token=tokens.get("access_token"),
++            )
++            break
++        except JWTError:
++            continue
++    if claims is None:
++        raise HTTPException(status_code=401, detail="The sign-in answer could not be verified.")
++    if not nonce or claims.get("nonce") != nonce:
++        raise HTTPException(status_code=401, detail="The sign-in expired or did not start here. Please try again.")
++    return claims
++
++
+ @router.post("/auth/oidc/callback/", response_model=TokenResponse)
+ async def oidc_callback(
+     request: Request,
+@@ -483,6 +558,11 @@ async def oidc_callback(
+     2. Validates the ID token signature and claims.
+     3. Finds or creates a local User matched by ``oidc_sub``.
+     4. Issues local JWT access + refresh tokens.
++
++    K Garden (``oidc_match_employee_code``): the verified id_token's claims are used (Keycloak's
++    userinfo refuses a token issued for the browser's address when asked at the internal one), the
++    person is matched to an existing account by employee code, and role and projects come from the
++    kg_* claims the K Garden access sync puts in Keycloak.
+     """
+     from app.config import get_settings
+ 
+@@ -498,17 +578,12 @@ async def oidc_callback(
+ 
+     import httpx
+ 
+-    # Discover provider endpoints
+     async with httpx.AsyncClient(timeout=10) as client:
+-        well_known = f"{s.oidc_issuer_url.rstrip('/')}/.well-known/openid-configuration"
+-        disc_resp = await client.get(well_known)
+-        if disc_resp.status_code != 200:
+-            raise HTTPException(status_code=502, detail="Could not reach OIDC provider.")
+-        disc = disc_resp.json()
++        disc = await _oidc_discovery(client)
+ 
+         # Exchange code for tokens
+         token_resp = await client.post(
+-            disc["token_endpoint"],
++            _oidc_url(disc["token_endpoint"], for_server=True),
+             data={
+                 "grant_type": "authorization_code",
+                 "code": code,
+@@ -518,20 +593,46 @@ async def oidc_callback(
+             },
+         )
+         if token_resp.status_code != 200:
++            logger.warning("OIDC token exchange refused: %s", token_resp.status_code)
+             raise HTTPException(status_code=401, detail="OIDC token exchange failed.")
+         tokens = token_resp.json()
+ 
+-        # Fetch userinfo
+-        userinfo_resp = await client.get(
+-            disc["userinfo_endpoint"],
+-            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+-        )
+-        if userinfo_resp.status_code != 200:
+-            raise HTTPException(status_code=401, detail="Could not fetch user info from OIDC provider.")
+-        userinfo = userinfo_resp.json()
++        if s.oidc_match_employee_code:
++            userinfo = await _verified_id_token(client, disc, tokens, str(body.get("nonce") or ""))
++        else:
++            # Fetch userinfo
++            userinfo_resp = await client.get(
++                _oidc_url(disc["userinfo_endpoint"], for_server=True),
++                headers={"Authorization": f"Bearer {tokens['access_token']}"},
++            )
++            if userinfo_resp.status_code != 200:
++                raise HTTPException(status_code=401, detail="Could not fetch user info from OIDC provider.")
++            userinfo = userinfo_resp.json()
+ 
+     from app.modules.users import kgarden_access
+ 
++    if s.oidc_match_employee_code:
++        from app.modules.users.schemas import normalize_employee_code
++
++        sub = str(userinfo.get("sub") or "")
++        employee_code = normalize_employee_code(
++            str(userinfo.get("kg_employee_code") or userinfo.get("preferred_username") or "")
++        )
++        if not sub or not employee_code:
++            raise HTTPException(status_code=400, detail="OIDC provider did not return the employee code.")
++        role = kgarden_access.role_for(userinfo) if kgarden_access.is_kgarden(userinfo) else None
++        result = await service.oidc_login_employee_code(
++            oidc_sub=sub,
++            oidc_issuer=s.oidc_issuer_url,
++            employee_code=employee_code,
++            role=role,
++        )
++        if role is not None:
++            await kgarden_access.sync_projects_for(service.session, sub, kgarden_access.project_ids(userinfo))
++        logger.info("K Garden sign-in: employee %s (role %s)", employee_code, role or "unchanged")
++        result.id_token = tokens.get("id_token")
++        return result
++
+     kgarden = kgarden_access.is_kgarden(userinfo)
+     sub = kgarden_access.subject(userinfo) if kgarden else userinfo.get("sub", "")
+     email = userinfo.get("email", "")
+@@ -702,7 +803,7 @@ async def reset_password(
+     return await service.reset_password(data)
+ 
+ 
+-
++
+ # ── Current user ───────────────────────────────────────────────────────────
+ 
+ 
+@@ -1698,22 +1799,22 @@ async def update_user(
+     return redact_model(UserResponse.model_validate(user), subject_id=user.id, viewer_id=viewer_id)
+ 
+ 
+-@router.post(
+-    "/{user_id}/reset-password/",
+-    response_model=UserResponse,
+-    dependencies=[Depends(RequirePermission("users.update"))],
+-)
+-async def admin_reset_password(
+-    user_id: uuid.UUID,
+-    data: AdminPasswordReset,
+-    viewer_id: CurrentUserId,
+-    service: UserService = Depends(_get_service),
+-) -> UserResponse:
+-    """Admin sets a temporary password; the person picks their own at next sign-in."""
+-    user = await service.admin_reset_password(user_id, data.new_password)
+-    return redact_model(UserResponse.model_validate(user), subject_id=user.id, viewer_id=viewer_id)
+-
+-
++@router.post(
++    "/{user_id}/reset-password/",
++    response_model=UserResponse,
++    dependencies=[Depends(RequirePermission("users.update"))],
++)
++async def admin_reset_password(
++    user_id: uuid.UUID,
++    data: AdminPasswordReset,
++    viewer_id: CurrentUserId,
++    service: UserService = Depends(_get_service),
++) -> UserResponse:
++    """Admin sets a temporary password; the person picks their own at next sign-in."""
++    user = await service.admin_reset_password(user_id, data.new_password)
++    return redact_model(UserResponse.model_validate(user), subject_id=user.id, viewer_id=viewer_id)
++
++
+ @router.delete(
+     "/{user_id}/",
+     status_code=204,
+diff --git a/backend/app/modules/users/schemas.py b/backend/app/modules/users/schemas.py
+index 42f885394..dbe0e1b60 100644
+--- a/backend/app/modules/users/schemas.py
++++ b/backend/app/modules/users/schemas.py
+@@ -125,6 +125,8 @@ class TokenResponse(BaseModel):
+     refresh_token: str
+     token_type: str = "bearer"
+     expires_in: int  # seconds
++    # K Garden: the OIDC id_token, so signing out can end the Keycloak session (id_token_hint)
++    id_token: str | None = None
+ 
+ 
+ class SessionResponse(BaseModel):
+diff --git a/backend/app/modules/users/service.py b/backend/app/modules/users/service.py
+index 27960a803..8ce20e297 100644
+--- a/backend/app/modules/users/service.py
++++ b/backend/app/modules/users/service.py
+@@ -24,7 +24,7 @@ from sqlalchemy import select, update
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.config import Settings
+-from app.core.demo_accounts import DEMO_ACCOUNT_EMAILS, DEMO_EMPLOYEE_CODES
++from app.core.demo_accounts import DEMO_ACCOUNT_EMAILS, DEMO_EMPLOYEE_CODES
+ from app.core.email import get_email_service
+ from app.core.events import event_bus
+ from app.core.jwt_keys import decode_jwt, encode_jwt
+@@ -159,10 +159,10 @@ def create_access_token(
+     }
+     if sid:
+         payload["sid"] = sid
+-    # A password an admin set must be replaced before anything else: the client
+-    # sends the user to the change-password screen while this claim is present.
+-    if getattr(user, "must_change_password", False):
+-        payload["pwd_change"] = True
++    # A password an admin set must be replaced before anything else: the client
++    # sends the user to the change-password screen while this claim is present.
++    if getattr(user, "must_change_password", False):
++        payload["pwd_change"] = True
+     if extra_claims:
+         payload.update(extra_claims)
+     return encode_jwt(payload, settings)
+@@ -438,18 +438,18 @@ class UserService:
+         _s = _get_settings()
+         mode = getattr(_s, "registration_mode", "open") or "open"
+ 
+-        # With employee-ID-only login every account is created by an admin (IT):
+-        # a self-registered account would have no employee code and could never
+-        # sign in.
+-        if _s.login_employee_code_only:
+-            raise HTTPException(
+-                status_code=status.HTTP_403_FORBIDDEN,
+-                detail=(
+-                    "Self-registration is disabled. Ask an administrator for an account, "
+-                    "or create the first one with 'openconstructionerp create-admin'."
+-                ),
+-            )
+-
++        # With employee-ID-only login every account is created by an admin (IT):
++        # a self-registered account would have no employee code and could never
++        # sign in.
++        if _s.login_employee_code_only:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail=(
++                    "Self-registration is disabled. Ask an administrator for an account, "
++                    "or create the first one with 'openconstructionerp create-admin'."
++                ),
++            )
++
+         # "First real user becomes admin" bootstrap, only on a genuinely fresh
+         # install: no real user row at all (active or not) and no real active
+         # admin. Seeded demo accounts and the desktop owner are not real users,
+@@ -568,13 +568,13 @@ class UserService:
+ 
+     # ── Admin: create user (BUG-USERS-CREATE) ──────────────────────────
+ 
+-    async def admin_create(self, data: AdminUserCreate, *, must_change_password: bool = True) -> User:
++    async def admin_create(self, data: AdminUserCreate, *, must_change_password: bool = True) -> User:
+         """Admin-only: create a user with an arbitrary role / active state.
+ 
+-        The admin chose the password, so by default the person must replace
+-        it with their own at first sign-in. The ``create-admin`` CLI passes
+-        ``False``: there the operator is setting up their own account.
+-
++        The admin chose the password, so by default the person must replace
++        it with their own at first sign-in. The ``create-admin`` CLI passes
++        ``False``: there the operator is setting up their own account.
++
+         Bypasses the public-registration policy (default-to-viewer, dormant
+         in gated modes, first-real-user-becomes-admin). The router gates
+         this behind ``RequirePermission("users.create")`` (admin only) and
+@@ -583,14 +583,14 @@ class UserService:
+ 
+         Raises:
+             HTTPException 409 if the email is already registered.
+-            HTTPException 422 if employee-ID-only login is on and no employee
+-                code was given (the account could never sign in).
++            HTTPException 422 if employee-ID-only login is on and no employee
++                code was given (the account could never sign in).
+         """
+-        if self.settings.login_employee_code_only and not data.employee_code:
+-            raise HTTPException(
+-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+-                detail="Employee code is required: staff sign in with their employee ID",
+-            )
++        if self.settings.login_employee_code_only and not data.employee_code:
++            raise HTTPException(
++                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++                detail="Employee code is required: staff sign in with their employee ID",
++            )
+         if data.email is not None and await self.user_repo.email_exists(data.email):
+             raise HTTPException(
+                 status_code=status.HTTP_409_CONFLICT,
+@@ -618,7 +618,7 @@ class UserService:
+             role=data.role,
+             locale=data.locale,
+             is_active=data.is_active,
+-            must_change_password=must_change_password,
++            must_change_password=must_change_password,
+             # metadata_ is the mapped attribute; metadata= would be dropped.
+             metadata_={"registration": {"created_by": "admin"}},
+         )
+@@ -682,23 +682,23 @@ class UserService:
+             # through to the real password-verify path instead of the shortcut.
+             and _demo_login_enabled()
+         )
+-        code_only = _get_settings().login_employee_code_only
+-        if _demo_allowed:
+-            # The demo accounts' employee IDs take the same shortcut as their
+-            # emails; with employee-ID-only login the emails do not.
+-            demo_email = DEMO_EMPLOYEE_CODES.get(email_norm.upper())
+-            if demo_email is None and not code_only and email_norm in _DEMO_EMAIL_WHITELIST:
+-                demo_email = email_norm
+-            if demo_email is not None:
+-                return await self.demo_login(demo_email)
++        code_only = _get_settings().login_employee_code_only
++        if _demo_allowed:
++            # The demo accounts' employee IDs take the same shortcut as their
++            # emails; with employee-ID-only login the emails do not.
++            demo_email = DEMO_EMPLOYEE_CODES.get(email_norm.upper())
++            if demo_email is None and not code_only and email_norm in _DEMO_EMAIL_WHITELIST:
++                demo_email = email_norm
++            if demo_email is not None:
++                return await self.demo_login(demo_email)
+ 
+         # The identifier is an email when it has an "@", otherwise an employee
+         # ID (รหัสพนักงาน). Both miss the same way, so the error does not tell
+-        # which kind of account exists. With employee-ID-only login an email
+-        # finds no account, through the same dummy check as a wrong ID.
++        # which kind of account exists. With employee-ID-only login an email
++        # finds no account, through the same dummy check as a wrong ID.
+         identifier = (data.email or "").strip()
+         if "@" in identifier:
+-            user = None if code_only else await self.user_repo.get_by_email(identifier)
++            user = None if code_only else await self.user_repo.get_by_email(identifier)
+         else:
+             user = await self.user_repo.get_by_employee_code(identifier)
+ 
+@@ -1054,6 +1054,49 @@ class UserService:
+ 
+         return await self._issue_token_pair(user)
+ 
++    async def oidc_login_employee_code(
++        self,
++        *,
++        oidc_sub: str,
++        oidc_issuer: str,
++        employee_code: str,
++        role: str | None = None,
++    ) -> TokenResponse:
++        """K Garden: sign in the EXISTING account with this employee code (never by email, never created).
++
++        Accounts come from the K Garden access sync. The Keycloak subject is linked on the first sign-in
++        and must match afterwards, so another Keycloak account can never take this one over. ``role``
++        (from the K Garden claims) is applied on every sign-in. An account switched off here because
++        K Garden access was removed is switched on again by a sign-in K Garden allowed.
++        """
++        from sqlalchemy import select
++
++        from app.modules.users.models import User
++
++        user = (await self.session.execute(select(User).where(User.employee_code == employee_code))).scalar_one_or_none()
++        if user is None:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail=f"ยังไม่มีบัญชีในระบบก่อสร้างสำหรับรหัสพนักงาน {employee_code} กรุณาติดต่อผู้ดูแลระบบ",
++            )
++        if user.oidc_sub and user.oidc_sub != oidc_sub:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="บัญชีนี้ผูกกับผู้ใช้ K Garden คนอื่นอยู่ กรุณาติดต่อผู้ดูแลระบบ",
++            )
++        user.oidc_sub = oidc_sub
++        user.oidc_issuer = oidc_issuer
++        # Signing in through K Garden, the person never uses a ConstructionERP password, so the
++        # "set your own password" step (accounts an admin or the access sync created) does not apply.
++        user.must_change_password = False
++        if role:
++            user.role = role
++            user.is_active = True
++        if not user.is_active:
++            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="บัญชีนี้ถูกปิดใช้งาน")
++        await self.session.flush()
++        return await self._issue_token_pair(user)
++
+     async def refresh_tokens(self, refresh_token: str) -> TokenResponse:
+         """Issue new token pair from a valid refresh token.
+ 
+@@ -1241,7 +1284,7 @@ class UserService:
+             user.id,
+             hashed_password=hash_password(data.new_password),
+             password_changed_at=datetime.now(UTC),
+-            must_change_password=False,
++            must_change_password=False,
+         )
+ 
+         # Audit trail - security-critical event: password change via reset token.
+@@ -1373,7 +1416,7 @@ class UserService:
+             user_id,
+             hashed_password=hash_password(data.new_password),
+             password_changed_at=datetime.now(UTC),
+-            must_change_password=False,
++            must_change_password=False,
+         )
+         logger.info("Password changed for user %s", user_email)
+ 
+@@ -1389,35 +1432,35 @@ class UserService:
+         # locking an intruder out would expect revocation to work.
+         return await self._issue_token_pair(user)
+ 
+-    async def admin_reset_password(self, user_id: uuid.UUID, new_password: str) -> User:
+-        """Admin sets a temporary password for someone who forgot theirs.
+-
+-        Staff report a forgotten password to IT (Thai edition: the KGarden IT
+-        system, not an emailed link); IT sets this and reads it out to them.
+-        Bumping ``password_changed_at`` signs them out everywhere, and the flag
+-        makes them choose their own password at the next sign-in.
+-        """
+-        user = await self.get_user(user_id)
+-        if not user.is_active:
+-            raise HTTPException(
+-                status_code=status.HTTP_409_CONFLICT,
+-                detail="This account is deactivated. Reactivate it first.",
+-            )
+-        user_email = user.email
+-        await self.user_repo.update_fields(
+-            user_id,
+-            hashed_password=hash_password(new_password),
+-            password_changed_at=datetime.now(UTC),
+-            must_change_password=True,
+-        )
+-        logger.info("Password reset by an admin for user %s", user_email)
+-        await _safe_publish(
+-            "users.password_reset.by_admin",
+-            {"user_id": str(user_id), "email": user_email},
+-            source_module="oe_users",
+-        )
+-        return await self.get_user(user_id)
+-
++    async def admin_reset_password(self, user_id: uuid.UUID, new_password: str) -> User:
++        """Admin sets a temporary password for someone who forgot theirs.
++
++        Staff report a forgotten password to IT (Thai edition: the KGarden IT
++        system, not an emailed link); IT sets this and reads it out to them.
++        Bumping ``password_changed_at`` signs them out everywhere, and the flag
++        makes them choose their own password at the next sign-in.
++        """
++        user = await self.get_user(user_id)
++        if not user.is_active:
++            raise HTTPException(
++                status_code=status.HTTP_409_CONFLICT,
++                detail="This account is deactivated. Reactivate it first.",
++            )
++        user_email = user.email
++        await self.user_repo.update_fields(
++            user_id,
++            hashed_password=hash_password(new_password),
++            password_changed_at=datetime.now(UTC),
++            must_change_password=True,
++        )
++        logger.info("Password reset by an admin for user %s", user_email)
++        await _safe_publish(
++            "users.password_reset.by_admin",
++            {"user_id": str(user_id), "email": user_email},
++            source_module="oe_users",
++        )
++        return await self.get_user(user_id)
++
+     async def list_users(
+         self,
+         offset: int = 0,
+diff --git a/backend/tests/unit/test_kgarden_keycloak.py b/backend/tests/unit/test_kgarden_keycloak.py
+new file mode 100644
+index 000000000..ffb561aac
+--- /dev/null
++++ b/backend/tests/unit/test_kgarden_keycloak.py
+@@ -0,0 +1,45 @@
++"""K Garden through Keycloak: provider addresses for the browser vs this server, and the setup warning."""
++
++from __future__ import annotations
++
++import pytest
++
++from app.modules.users import kgarden_access as kg
++from app.modules.users import router
++
++
++class _S:
++    oidc_issuer_url = "http://kc.localhost:8020/realms/kgarden"
++    oidc_internal_issuer_url = "http://host.lima.internal:8025/realms/kgarden"
++
++
++@pytest.fixture
++def settings(monkeypatch):
++    s = _S()
++    monkeypatch.setattr("app.config.get_settings", lambda: s)
++    return s
++
++
++def test_server_calls_go_to_the_internal_address(settings):
++    url = "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/token"
++    assert router._oidc_url(url, for_server=True) == "http://host.lima.internal:8025/realms/kgarden/protocol/openid-connect/token"
++
++
++def test_browser_addresses_go_to_the_public_issuer(settings):
++    url = "http://host.lima.internal:8025/realms/kgarden/protocol/openid-connect/auth"
++    assert router._oidc_url(url, for_server=False) == "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/auth"
++    public = "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/logout"
++    assert router._oidc_url(public, for_server=False) == public
++
++
++def test_no_internal_address_changes_nothing(settings):
++    settings.oidc_internal_issuer_url = ""
++    url = "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/token"
++    assert router._oidc_url(url, for_server=True) == url
++
++
++def test_keycloak_mode_needs_no_erpnext_poller_key(monkeypatch):
++    monkeypatch.setenv("KGARDEN_ACCESS_ENABLED", "true")
++    monkeypatch.delenv("KGARDEN_ACCESS_API_KEY", raising=False)
++    assert kg.setup_problem(True, {}, keycloak=True) is None
++    assert "KGARDEN_ACCESS_API_KEY" in (kg.setup_problem(True, {}) or "")
+diff --git a/frontend/src/features/auth/LoginPage.tsx b/frontend/src/features/auth/LoginPage.tsx
+index f20f38a01..a50472e46 100644
+--- a/frontend/src/features/auth/LoginPage.tsx
++++ b/frontend/src/features/auth/LoginPage.tsx
+@@ -74,6 +74,38 @@ function ThemeSwitch() {
+   );
+ }
+ 
++type OidcConfig = {
++  enabled: boolean;
++  issuer_url: string;
++  authorization_endpoint?: string;
++  end_session_endpoint?: string;
++  client_id: string;
++  scopes: string;
++  prompt?: string;
++  kgarden?: boolean;
++};
++
++/** Send the browser to the OIDC provider. state and nonce tie the answer to this browser (OidcCallback). */
++function startOidcSignIn(cfg: OidcConfig) {
++  const state = crypto.randomUUID();
++  const nonce = crypto.randomUUID();
++  sessionStorage.setItem('oe_oidc_state', state);
++  sessionStorage.setItem('oe_oidc_nonce', nonce);
++  sessionStorage.setItem('oe_oidc_end_session', cfg.end_session_endpoint || '');
++  const params = new URLSearchParams({
++    client_id: cfg.client_id,
++    response_type: 'code',
++    scope: cfg.scopes,
++    redirect_uri: `${window.location.origin}/auth/oidc/callback`,
++    state,
++    nonce,
++  });
++  if (cfg.kgarden) params.set('ui_locales', 'th');
++  if (cfg.prompt) params.set('prompt', cfg.prompt);
++  const authorize = cfg.authorization_endpoint || `${cfg.issuer_url}/protocol/openid-connect/auth`;
++  window.location.href = `${authorize}?${params}`;
++}
++
+ export function LoginPage() {
+   const { t, i18n } = useTranslation();
+   const navigate = useNavigate();
+@@ -239,18 +271,19 @@ export function LoginPage() {
+   }, []);
+ 
+   // OIDC configuration (fetched once on mount)
+-  const [oidcConfig, setOidcConfig] = useState<{
+-    enabled: boolean;
+-    issuer_url: string;
+-    client_id: string;
+-    scopes: string;
+-  } | null>(null);
++  const [oidcConfig, setOidcConfig] = useState<OidcConfig | null>(null);
++  // K Garden: ?local=1 keeps the password form for break-glass accounts; otherwise the login page
++  // goes straight to the one K Garden sign-in.
++  const localLogin = new URLSearchParams(location.search).get('local') === '1';
+   useEffect(() => {
+     fetch('/api/v1/users/auth/oidc/config/')
+       .then((r) => r.json())
+-      .then((d) => setOidcConfig(d))
++      .then((d: OidcConfig) => {
++        setOidcConfig(d);
++        if (d?.enabled && d.kgarden && !localLogin) startOidcSignIn(d);
++      })
+       .catch(() => setOidcConfig(null));
+-  }, []);
++  }, [localLogin]);
+ 
+   const handleSubmit = async (e: FormEvent) => {
+     e.preventDefault();
+@@ -944,24 +977,11 @@ export function LoginPage() {
+                   size="lg"
+                   className="w-full"
+                   icon={<ShieldCheck size={16} />}
+-                  onClick={() => {
+-                    // state ties the provider's answer to this browser (checked in OidcCallback).
+-                    const state = crypto.randomUUID();
+-                    sessionStorage.setItem('oe_oidc_state', state);
+-                    const params = new URLSearchParams({
+-                      client_id: oidcConfig.client_id,
+-                      response_type: 'code',
+-                      scope: oidcConfig.scopes,
+-                      redirect_uri: `${window.location.origin}/auth/oidc/callback`,
+-                      state,
+-                    });
+-                    const authorize =
+-                      oidcConfig.authorization_endpoint ||
+-                      `${oidcConfig.issuer_url}/protocol/openid-connect/auth`;
+-                    window.location.href = `${authorize}?${params}`;
+-                  }}
++                  onClick={() => startOidcSignIn(oidcConfig)}
+                 >
+-                  {t('auth.sso_login', { defaultValue: 'Sign in with SSO' })}
++                  {oidcConfig.kgarden
++                    ? t('auth.kgarden_login', { defaultValue: 'เข้าสู่ระบบด้วย K Garden' })
++                    : t('auth.sso_login', { defaultValue: 'Sign in with SSO' })}
+                 </Button>
+               </div>
+             )}
+diff --git a/frontend/src/features/auth/OidcCallback.tsx b/frontend/src/features/auth/OidcCallback.tsx
+index b39062bf9..e6494c4ee 100644
+--- a/frontend/src/features/auth/OidcCallback.tsx
++++ b/frontend/src/features/auth/OidcCallback.tsx
+@@ -8,7 +8,7 @@
+ import { useEffect, useState } from 'react';
+ import { useNavigate, useSearchParams } from 'react-router-dom';
+ import { Loader2 } from 'lucide-react';
+-import { readRememberChoice, useAuthStore } from '@/stores/useAuthStore';
++import { OIDC_LOGOUT_KEY, readRememberChoice, useAuthStore } from '@/stores/useAuthStore';
+ 
+ export function OidcCallback() {
+   const [searchParams] = useSearchParams();
+@@ -38,11 +38,17 @@ export function OidcCallback() {
+       return;
+     }
+ 
++    const nonce = sessionStorage.getItem('oe_oidc_nonce') || '';
++    const endSession = sessionStorage.getItem('oe_oidc_end_session') || '';
++    sessionStorage.removeItem('oe_oidc_nonce');
++    sessionStorage.removeItem('oe_oidc_end_session');
++
+     fetch('/api/v1/users/auth/oidc/callback/', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+         code,
++        nonce,
+         redirect_uri: `${window.location.origin}/auth/oidc/callback`,
+       }),
+     })
+@@ -54,6 +60,10 @@ export function OidcCallback() {
+         return res.json();
+       })
+       .then((data) => {
++        // K Garden: signing out here also ends the K Garden (Keycloak) session (see useAuthStore.logout).
++        if (data.id_token && endSession) {
++          localStorage.setItem(OIDC_LOGOUT_KEY, JSON.stringify({ end: endSession, id_token: data.id_token }));
++        }
+         setTokens(data.access_token, data.refresh_token, readRememberChoice());
+         navigate('/', { replace: true });
+       })
+diff --git a/frontend/src/stores/useAuthStore.ts b/frontend/src/stores/useAuthStore.ts
+index 6a54f0639..2967acccc 100644
+--- a/frontend/src/stores/useAuthStore.ts
++++ b/frontend/src/stores/useAuthStore.ts
+@@ -50,16 +50,16 @@ function decodeTokenPayload(token: string | null): Record<string, unknown> | nul
+   }
+ }
+ 
+-/**
+- * Whether this sign-in still runs on a password an admin chose (a new
+- * account, an IT reset). The server refuses everything but the password
+- * change until the person picks their own; this claim lets the app send them
+- * straight to that screen.
+- */
+-export function tokenRequiresPasswordChange(token: string | null): boolean {
+-  return decodeTokenPayload(token)?.pwd_change === true;
+-}
+-
++/**
++ * Whether this sign-in still runs on a password an admin chose (a new
++ * account, an IT reset). The server refuses everything but the password
++ * change until the person picks their own; this claim lets the app send them
++ * straight to that screen.
++ */
++export function tokenRequiresPasswordChange(token: string | null): boolean {
++  return decodeTokenPayload(token)?.pwd_change === true;
++}
++
+ /**
+  * Outcome of a refresh attempt. `rejected` means the server refused the
+  * refresh token (expired, revoked, password changed, account deactivated) and
+@@ -151,6 +151,8 @@ interface AuthState {
+ }
+ 
+ const KEY_ACCESS = 'oe_access_token';
++/** K Garden: where the OIDC sign-out (end_session + id_token) is kept for logout(). */
++export const OIDC_LOGOUT_KEY = 'oe_oidc_logout';
+ const KEY_REFRESH = 'oe_refresh_token';
+ const KEY_REMEMBER = 'oe_remember';
+ const KEY_EMAIL = 'oe_user_email';
+@@ -560,6 +562,22 @@ export function createAuthStore(env: AuthTabEnv) {
+         local.removeItem(KEY_COMPANY_TYPE);
+         clearSession();
+         env.channel?.post({ type: 'logout' });
++        // K Garden: also end the K Garden (Keycloak) session, so the next person on this device has
++        // to sign in, and come back to the login page.
++        let oidc: { end?: string; id_token?: string } | null = null;
++        try {
++          oidc = JSON.parse(local.getItem(OIDC_LOGOUT_KEY) || 'null');
++        } catch {
++          oidc = null;
++        }
++        local.removeItem(OIDC_LOGOUT_KEY);
++        if (oidc?.end && oidc.id_token && typeof window !== 'undefined') {
++          const params = new URLSearchParams({
++            id_token_hint: oidc.id_token,
++            post_logout_redirect_uri: `${window.location.origin}/login`,
++          });
++          window.location.assign(`${oidc.end}?${params}`);
++        }
+       },
+ 
+       logoutThisTab: () => clearSession(),

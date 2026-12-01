@@ -1,0 +1,192 @@
+diff --git a/backend/alembic/versions/v71_session_oidc_sid.py b/backend/alembic/versions/v71_session_oidc_sid.py
+new file mode 100644
+index 000000000..857efd779
+--- /dev/null
++++ b/backend/alembic/versions/v71_session_oidc_sid.py
+@@ -0,0 +1,26 @@
++"""K Garden: ``oe_users_session.oidc_sid`` - the Keycloak session a login came from, so Keycloak's
++back-channel logout can end it. Idempotent.
++
++Revision ID: v71_session_oidc_sid
++Revises: v70_kg_assets
++"""
++
++import sqlalchemy as sa
++from alembic import op
++
++revision = "v71_session_oidc_sid"
++down_revision = "v70_kg_assets"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    cols = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("oe_users_session")}
++    if "oidc_sid" not in cols:
++        op.add_column("oe_users_session", sa.Column("oidc_sid", sa.String(64), nullable=True))
++        op.create_index("ix_oe_users_session_oidc_sid", "oe_users_session", ["oidc_sid"])
++
++
++def downgrade() -> None:
++    op.drop_index("ix_oe_users_session_oidc_sid", table_name="oe_users_session")
++    op.drop_column("oe_users_session", "oidc_sid")
+diff --git a/backend/app/modules/users/models.py b/backend/app/modules/users/models.py
+index 23078672b..90180665e 100644
+--- a/backend/app/modules/users/models.py
++++ b/backend/app/modules/users/models.py
+@@ -37,10 +37,10 @@ class User(Base):
+     # this timestamp are considered invalid - see dependencies.get_current_user.
+     # Used to invalidate existing sessions on password change.
+     password_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+-    # Set when an admin chose this password (a new account, an IT reset); the
+-    # person must replace it with their own before doing anything else. See
+-    # dependencies.get_current_user_payload; cleared by change_password.
+-    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
++    # Set when an admin chose this password (a new account, an IT reset); the
++    # person must replace it with their own before doing anything else. See
++    # dependencies.get_current_user_payload; cleared by change_password.
++    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+     # GDPR Art. 17 erasure marker. When the account holder self-erases via
+     # DELETE /api/v1/users/me the row is anonymised in place (PII nulled,
+     # password hash invalidated, is_active flipped False) rather than hard
+@@ -176,6 +176,9 @@ class UserSession(Base):
+     # names one session, indexed because every authenticated request looks a
+     # token up by it.
+     sid: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
++    # K Garden: the Keycloak session (its ``sid``) this login came from, so Keycloak's back-channel
++    # logout (someone signs out anywhere in K Garden) revokes it. Empty for password logins.
++    oidc_sid: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+     user_id: Mapped[uuid.UUID] = mapped_column(
+         GUID(),
+         ForeignKey("oe_users_user.id", ondelete="CASCADE"),
+diff --git a/backend/app/modules/users/router.py b/backend/app/modules/users/router.py
+index fc5879655..3b1ea1b84 100644
+--- a/backend/app/modules/users/router.py
++++ b/backend/app/modules/users/router.py
+@@ -38,7 +38,7 @@ import logging
+ import uuid
+ from typing import Any, Literal
+ 
+-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
++from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+ from pydantic import BaseModel
+ 
+ from app.core.demo_accounts import DEMO_ACCOUNT_EMAILS
+@@ -543,6 +543,44 @@ async def _verified_id_token(client, disc: dict, tokens: dict, nonce: str) -> di
+     return claims
+ 
+ 
++BACKCHANNEL_EVENT = "http://schemas.openid.net/event/backchannel-logout"
++
++
++@router.post("/auth/oidc/backchannel-logout/")
++async def oidc_backchannel_logout(request: Request, service: UserService = Depends(_get_service)) -> Response:
++    """K Garden: Keycloak calls this (server to server) when a K Garden session ends anywhere - the home
++    page's sign-out, another app's sign-out, an admin ending it. The signed logout_token names the Keycloak
++    session (``sid``); every ConstructionERP session opened from it is revoked, so the next request from
++    that browser is refused and goes back to the K Garden sign-in. OpenID Connect Back-Channel Logout 1.0."""
++    import httpx
++    from jose import JWTError, jwt
++
++    from app.config import get_settings
++
++    s = get_settings()
++    form = await request.form()
++    raw = str(form.get("logout_token") or "")
++    if not s.oidc_enabled or not s.oidc_issuer_url or not raw:
++        raise HTTPException(status_code=400, detail="invalid_request")
++    async with httpx.AsyncClient(timeout=15.0) as client:
++        disc = await _oidc_discovery(client)
++        keys = await client.get(_oidc_url(disc["jwks_uri"], for_server=True))
++    claims: dict | None = None
++    for issuer in {s.oidc_issuer_url.rstrip("/"), str(disc.get("issuer", "")).rstrip("/")}:
++        try:
++            claims = jwt.decode(raw, keys.json(), algorithms=["RS256", "ES256", "PS256"],
++                                audience=s.oidc_client_id, issuer=issuer, options={"verify_at_hash": False})
++            break
++        except JWTError:
++            continue
++    if claims is None or BACKCHANNEL_EVENT not in (claims.get("events") or {}) or "nonce" in claims or not claims.get("sid"):
++        logger.info("K Garden back-channel logout refused: token not valid")
++        raise HTTPException(status_code=400, detail="invalid_request")
++    ended = await service.revoke_oidc_sessions(str(claims["sid"]))
++    logger.info("K Garden back-channel logout: %d session(s) ended", ended)
++    return Response(status_code=200, headers={"Cache-Control": "no-store"})
++
++
+ @router.post("/auth/oidc/callback/", response_model=TokenResponse)
+ async def oidc_callback(
+     request: Request,
+@@ -626,6 +664,7 @@ async def oidc_callback(
+             oidc_issuer=s.oidc_issuer_url,
+             employee_code=employee_code,
+             role=role,
++            oidc_sid=str(userinfo.get("sid") or "") or None,
+         )
+         if role is not None:
+             await kgarden_access.sync_projects_for(service.session, sub, kgarden_access.project_ids(userinfo))
+diff --git a/backend/app/modules/users/service.py b/backend/app/modules/users/service.py
+index 8ce20e297..eae1d7b5d 100644
+--- a/backend/app/modules/users/service.py
++++ b/backend/app/modules/users/service.py
+@@ -276,7 +276,7 @@ class UserService:
+ 
+     # ── Sessions ───────────────────────────────────────────────────────
+ 
+-    async def _issue_token_pair(self, user: User, *, sid: str | None = None) -> TokenResponse:
++    async def _issue_token_pair(self, user: User, *, sid: str | None = None, oidc_sid: str | None = None) -> TokenResponse:
+         """Mint an access/refresh pair belonging to one revocable session.
+ 
+         The single place in this service that mints a pair. Every endpoint
+@@ -291,14 +291,14 @@ class UserService:
+         multiply rows or escape a revocation: the new pair carries the same
+         name as the old, so the row that refuses one refuses the other.
+         """
+-        sid = await self._open_session(user) if sid is None else await self._extend_session(sid, user)
++        sid = await self._open_session(user, oidc_sid=oidc_sid) if sid is None else await self._extend_session(sid, user)
+         return TokenResponse(
+             access_token=create_access_token(user, self.settings, sid=sid),
+             refresh_token=create_refresh_token(user, self.settings, sid=sid),
+             expires_in=self.settings.jwt_expire_minutes * 60,
+         )
+ 
+-    async def _open_session(self, user: User) -> str:
++    async def _open_session(self, user: User, *, oidc_sid: str | None = None) -> str:
+         """Record a new session and return the ``sid`` its tokens will carry.
+ 
+         Flushed rather than left pending so the insert is ordered before the
+@@ -314,6 +314,7 @@ class UserService:
+         self.session.add(
+             UserSession(
+                 sid=sid,
++                oidc_sid=oidc_sid or None,
+                 user_id=user.id,
+                 # The refresh horizon, matching the refresh token minted with
+                 # it. Also the pruning boundary, so it must never be shorter
+@@ -1061,6 +1062,7 @@ class UserService:
+         oidc_issuer: str,
+         employee_code: str,
+         role: str | None = None,
++        oidc_sid: str | None = None,
+     ) -> TokenResponse:
+         """K Garden: sign in the EXISTING account with this employee code (never by email, never created).
+ 
+@@ -1095,7 +1097,17 @@ class UserService:
+         if not user.is_active:
+             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="บัญชีนี้ถูกปิดใช้งาน")
+         await self.session.flush()
+-        return await self._issue_token_pair(user)
++        return await self._issue_token_pair(user, oidc_sid=oidc_sid)
++
++    async def revoke_oidc_sessions(self, oidc_sid: str) -> int:
++        """K Garden back-channel logout: end every session opened from this Keycloak session."""
++        result = await self.session.execute(
++            update(UserSession)
++            .where(UserSession.oidc_sid == oidc_sid, UserSession.revoked_at.is_(None))
++            .values(revoked_at=datetime.now(UTC))
++        )
++        await self.session.flush()
++        return result.rowcount or 0
+ 
+     async def refresh_tokens(self, refresh_token: str) -> TokenResponse:
+         """Issue new token pair from a valid refresh token.

@@ -1,0 +1,134 @@
+diff --git a/frontend/src/features/auth/LoginPage.tsx b/frontend/src/features/auth/LoginPage.tsx
+index a50472e46..f0f58eccb 100644
+--- a/frontend/src/features/auth/LoginPage.tsx
++++ b/frontend/src/features/auth/LoginPage.tsx
+@@ -86,8 +86,10 @@ type OidcConfig = {
+ };
+ 
+ /** Send the browser to the OIDC provider. state and nonce tie the answer to this browser (OidcCallback). */
+-function startOidcSignIn(cfg: OidcConfig) {
++function startOidcSignIn(cfg: OidcConfig, next = '/') {
+   const state = crypto.randomUUID();
++  // K Garden: the page the person was sent to (e.g. /approvals from the home page) survives the round trip.
++  sessionStorage.setItem('oe_oidc_next', next);
+   const nonce = crypto.randomUUID();
+   sessionStorage.setItem('oe_oidc_state', state);
+   sessionStorage.setItem('oe_oidc_nonce', nonce);
+@@ -280,10 +282,10 @@ export function LoginPage() {
+       .then((r) => r.json())
+       .then((d: OidcConfig) => {
+         setOidcConfig(d);
+-        if (d?.enabled && d.kgarden && !localLogin) startOidcSignIn(d);
++        if (d?.enabled && d.kgarden && !localLogin) startOidcSignIn(d, nextPath);
+       })
+       .catch(() => setOidcConfig(null));
+-  }, [localLogin]);
++  }, [localLogin, nextPath]);
+ 
+   const handleSubmit = async (e: FormEvent) => {
+     e.preventDefault();
+@@ -977,7 +979,7 @@ export function LoginPage() {
+                   size="lg"
+                   className="w-full"
+                   icon={<ShieldCheck size={16} />}
+-                  onClick={() => startOidcSignIn(oidcConfig)}
++                  onClick={() => startOidcSignIn(oidcConfig, nextPath)}
+                 >
+                   {oidcConfig.kgarden
+                     ? t('auth.kgarden_login', { defaultValue: 'เข้าสู่ระบบด้วย K Garden' })
+diff --git a/frontend/src/features/auth/OidcCallback.tsx b/frontend/src/features/auth/OidcCallback.tsx
+index e6494c4ee..264e3ab5f 100644
+--- a/frontend/src/features/auth/OidcCallback.tsx
++++ b/frontend/src/features/auth/OidcCallback.tsx
+@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react';
+ import { useNavigate, useSearchParams } from 'react-router-dom';
+ import { Loader2 } from 'lucide-react';
+ import { OIDC_LOGOUT_KEY, readRememberChoice, useAuthStore } from '@/stores/useAuthStore';
++import { safeNextPath } from './nextPath';
+ 
+ export function OidcCallback() {
+   const [searchParams] = useSearchParams();
+@@ -65,7 +66,10 @@ export function OidcCallback() {
+           localStorage.setItem(OIDC_LOGOUT_KEY, JSON.stringify({ end: endSession, id_token: data.id_token }));
+         }
+         setTokens(data.access_token, data.refresh_token, readRememberChoice());
+-        navigate('/', { replace: true });
++        // back to the page the sign-in started from (validated: internal paths only)
++        const next = safeNextPath(`next=${encodeURIComponent(sessionStorage.getItem('oe_oidc_next') || '/')}`);
++        sessionStorage.removeItem('oe_oidc_next');
++        navigate(next, { replace: true });
+       })
+       .catch((err) => {
+         setError(err instanceof Error ? err.message : 'SSO login failed');
+diff --git a/frontend/src/shared/lib/api.ts b/frontend/src/shared/lib/api.ts
+index 96a62b9e3..6b96bf739 100644
+--- a/frontend/src/shared/lib/api.ts
++++ b/frontend/src/shared/lib/api.ts
+@@ -476,13 +476,21 @@ function forceLogoutRedirect(path: string, statusText: string, everywhere = fals
+   // Only a refresh token the server refused ends the session for every tab.
+   // Any other 401 (one endpoint refusing a fresh token, a stray auth call)
+   // is this tab's problem, and the others carry on.
+-  if (everywhere) useAuthStore.getState().logout();
++  // K Garden: a refused session most often means K Garden signed the person out (back-channel), so the
++  // Keycloak session is already over: straight back to /login?next=..., not through Keycloak's sign-out page.
++  if (everywhere) useAuthStore.getState().logout({ endKeycloak: false });
+   else useAuthStore.getState().logoutThisTab();
+   if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
+-    window.location.href = '/login';
++    window.location.href = loginUrlForHere();
+   }
+ }
+ 
++/** K Garden: /login remembering this page (?next=), so signing in again comes back here, not the dashboard. */
++export function loginUrlForHere(): string {
++  const here = window.location.pathname + window.location.search;
++  return here && here !== '/' ? `/login?next=${encodeURIComponent(here)}` : '/login';
++}
++
+ /**
+  * Core fetch wrapper.
+  *
+diff --git a/frontend/src/stores/useAuthStore.ts b/frontend/src/stores/useAuthStore.ts
+index 2967acccc..528c50fac 100644
+--- a/frontend/src/stores/useAuthStore.ts
++++ b/frontend/src/stores/useAuthStore.ts
+@@ -118,7 +118,8 @@ interface AuthState {
+    * the session on the server. For a deliberate sign-out, or a refresh token
+    * the server refused.
+    */
+-  logout: () => void;
++  /** `endKeycloak: false`: the K Garden session is already over (the server refused this sign-in), skip its sign-out page. */
++  logout: (opts?: { endKeycloak?: boolean }) => void;
+   /**
+    * Drop the session in this tab only. For a 401 that is not a verdict on the
+    * session as a whole: the other tabs keep working, and a reload of this one
+@@ -534,7 +535,7 @@ export function createAuthStore(env: AuthTabEnv) {
+         void get().syncRoleFromServer();
+       },
+ 
+-      logout: () => {
++      logout: (opts?: { endKeycloak?: boolean }) => {
+         // End the session on the server too, so a refresh token left in any
+         // copy of storage is worth nothing. Best effort: signing out locally
+         // must not wait on, or fail with, the network.
+@@ -571,7 +572,7 @@ export function createAuthStore(env: AuthTabEnv) {
+           oidc = null;
+         }
+         local.removeItem(OIDC_LOGOUT_KEY);
+-        if (oidc?.end && oidc.id_token && typeof window !== 'undefined') {
++        if (opts?.endKeycloak !== false && oidc?.end && oidc.id_token && typeof window !== 'undefined') {
+           const params = new URLSearchParams({
+             id_token_hint: oidc.id_token,
+             post_logout_redirect_uri: `${window.location.origin}/login`,
+@@ -780,6 +781,10 @@ export const useAuthStore = createAuthStore({
+   fetch: (input, init) => fetch(input, init),
+   reload: () => window.location.reload(),
+   goToLogin: () => {
+-    if (!window.location.pathname.includes('/login')) window.location.href = '/login';
++    if (!window.location.pathname.includes('/login')) {
++      // K Garden: keep the page (?next=) so signing in again comes back to it
++      const here = window.location.pathname + window.location.search;
++      window.location.href = here && here !== '/' ? `/login?next=${encodeURIComponent(here)}` : '/login';
++    }
+   },
+ });

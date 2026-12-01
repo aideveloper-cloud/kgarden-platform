@@ -1,0 +1,3185 @@
+diff --git a/backend/alembic/versions/v70_kg_assets.py b/backend/alembic/versions/v70_kg_assets.py
+new file mode 100644
+index 000000000..56247fc43
+--- /dev/null
++++ b/backend/alembic/versions/v70_kg_assets.py
+@@ -0,0 +1,45 @@
++"""K Garden company assets: ``oe_kg_asset`` (phone lines, vehicles, tools and consumables).
++
++The app also builds it with create_all at startup; this keeps alembic's chain complete. Idempotent.
++
++Revision ID: v70_kg_assets
++Revises: v69_user_must_change_password
++"""
++
++import sqlalchemy as sa
++from alembic import op
++
++revision = "v70_kg_assets"
++down_revision = "v69_user_must_change_password"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    if sa.inspect(op.get_bind()).has_table("oe_kg_asset"):
++        return
++    op.create_table(
++        "oe_kg_asset",
++        sa.Column("id", sa.String(36), primary_key=True),
++        sa.Column("kind", sa.String(20), nullable=False, index=True),
++        sa.Column("name", sa.String(500), nullable=False),
++        sa.Column("category", sa.String(100)),
++        sa.Column("code", sa.String(100), index=True),
++        sa.Column("description", sa.Text()),
++        sa.Column("quantity", sa.Numeric(18, 4)),
++        sa.Column("check_status", sa.String(30), nullable=False, server_default="not_checked"),
++        sa.Column("recheck", sa.Boolean(), nullable=False, server_default="0"),
++        sa.Column("note", sa.Text()),
++        sa.Column("attributes", sa.JSON(), nullable=False),
++        sa.Column("photo", sa.String(200)),
++        sa.Column("source_ref", sa.String(200), unique=True),
++        sa.Column("updated_by", sa.String(36)),
++        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
++        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
++    )
++    op.create_index("ix_kg_asset_kind_category", "oe_kg_asset", ["kind", "category"])
++
++
++def downgrade() -> None:
++    if sa.inspect(op.get_bind()).has_table("oe_kg_asset"):
++        op.drop_table("oe_kg_asset")
+diff --git a/backend/alembic/versions/v71_session_oidc_sid.py b/backend/alembic/versions/v71_session_oidc_sid.py
+new file mode 100644
+index 000000000..857efd779
+--- /dev/null
++++ b/backend/alembic/versions/v71_session_oidc_sid.py
+@@ -0,0 +1,26 @@
++"""K Garden: ``oe_users_session.oidc_sid`` - the Keycloak session a login came from, so Keycloak's
++back-channel logout can end it. Idempotent.
++
++Revision ID: v71_session_oidc_sid
++Revises: v70_kg_assets
++"""
++
++import sqlalchemy as sa
++from alembic import op
++
++revision = "v71_session_oidc_sid"
++down_revision = "v70_kg_assets"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    cols = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("oe_users_session")}
++    if "oidc_sid" not in cols:
++        op.add_column("oe_users_session", sa.Column("oidc_sid", sa.String(64), nullable=True))
++        op.create_index("ix_oe_users_session_oidc_sid", "oe_users_session", ["oidc_sid"])
++
++
++def downgrade() -> None:
++    op.drop_index("ix_oe_users_session_oidc_sid", table_name="oe_users_session")
++    op.drop_column("oe_users_session", "oidc_sid")
+diff --git a/backend/app/config.py b/backend/app/config.py
+index c856553c0..9d55cb0dd 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -293,7 +293,7 @@ class Settings(BaseSettings):
+         )
+ 
+     # ── App ──────────────────────────────────────────────────────────────
+-    app_name: str = "OpenConstructionERP"
++    app_name: str = "KGF-Construction"
+     app_version: str = Field(default_factory=_detect_version)
+     app_env: Literal["development", "staging", "production"] = "development"
+     # Off unless asked for. Debug switches on verbose 422 bodies (the raw
+@@ -494,6 +494,17 @@ class Settings(BaseSettings):
+     # Groups are read from the userinfo "groups" claim (Keycloak sends this when
+     # the groups client scope is included). First matching group wins.
+     oidc_group_role_map: str = ""
++    # K Garden (Keycloak): the issuer as THIS server reaches it when browsers use another address
++    # (containers: the browser's kc.localhost is not the server's). Server-side calls (discovery, token,
++    # keys) go here; browser addresses stay on oidc_issuer_url. Empty = same as oidc_issuer_url.
++    oidc_internal_issuer_url: str = ""
++    # Keycloak ``prompt``: "" uses the K Garden sign-in the person already has; "login" asks every time
++    # (shared tablets).
++    oidc_prompt: str = ""
++    # K Garden: an OIDC sign-in is matched to an EXISTING account by employee code (the Keycloak user
++    # name, claim kg_employee_code / preferred_username), never by email and never auto-created: accounts
++    # come from the K Garden access sync. The login page then goes straight to the K Garden sign-in.
++    oidc_match_employee_code: bool = False
+     # Default role handed to users who self-register after the very first
+     # (bootstrap) user. ``viewer`` is the safe default - read-only across
+     # the app. Can be raised to ``editor`` or ``manager`` for trusted
+@@ -522,15 +533,15 @@ class Settings(BaseSettings):
+     # registration can set ``OE_REGISTRATION_MODE=open`` in their .env.
+     registration_mode: Literal["open", "email-verify", "admin-approve", "closed"] = "admin-approve"
+ 
+-    # Thai edition (KGF-Construction): staff sign in with their employee ID
+-    # (รหัสพนักงาน) only. The login form refuses an email address, the admin
+-    # must give every new account an employee ID, and self-registration is
+-    # off, bootstrap included; the first administrator comes from
+-    # ``openconstructionerp create-admin``. ``false`` restores upstream
+-    # behaviour (email or employee ID, registration per registration_mode).
+-    # Env: ``OE_LOGIN_EMPLOYEE_CODE_ONLY`` / ``LOGIN_EMPLOYEE_CODE_ONLY``.
+-    login_employee_code_only: bool = True
+-
++    # Thai edition (KGF-Construction): staff sign in with their employee ID
++    # (รหัสพนักงาน) only. The login form refuses an email address, the admin
++    # must give every new account an employee ID, and self-registration is
++    # off, bootstrap included; the first administrator comes from
++    # ``openconstructionerp create-admin``. ``false`` restores upstream
++    # behaviour (email or employee ID, registration per registration_mode).
++    # Env: ``OE_LOGIN_EMPLOYEE_CODE_ONLY`` / ``LOGIN_EMPLOYEE_CODE_ONLY``.
++    login_employee_code_only: bool = True
++
+     # Who may verify a punch item. ``different_user`` (default) is the
+     # four-eyes rule: the verifier must hold ``punchlist.verify`` and must not
+     # be the person who resolved the item, so an item has to be resolved
+diff --git a/backend/app/core/email/templates.py b/backend/app/core/email/templates.py
+index 2728b18c9..567b0409d 100644
+--- a/backend/app/core/email/templates.py
++++ b/backend/app/core/email/templates.py
+@@ -17,7 +17,7 @@ from __future__ import annotations
+ from functools import lru_cache
+ 
+ _LOGO_URL = "https://openconstructionerp.com/logo-128.png"
+-_APP_NAME = "OpenConstructionERP"
++_APP_NAME = "KGF-Construction"
+ 
+ 
+ @lru_cache(maxsize=1)
+@@ -149,7 +149,7 @@ def template_password_reset(
+     to copy-paste or forwarded-email attack paths.
+     """
+     greeting = f"Hi {recipient_name}," if recipient_name else "Hello,"
+-    subject = "Reset your OpenConstructionERP password"
++    subject = "Reset your KGF-Construction password"
+     body = (
+         f"<p>{greeting}</p>"
+         f"<p>We received a request to reset the password on your "
+diff --git a/backend/app/core/pdf_branding.py b/backend/app/core/pdf_branding.py
+index 7ab856a1b..dee7ce7e6 100644
+--- a/backend/app/core/pdf_branding.py
++++ b/backend/app/core/pdf_branding.py
+@@ -66,7 +66,7 @@ from typing import Any
+ logger = logging.getLogger(__name__)
+ 
+ #: The brand shown when no workspace branding is set (or it cannot be read).
+-DEFAULT_BRAND = "OpenConstructionERP"
++DEFAULT_BRAND = "KGF-Construction"
+ 
+ #: Footer text colour and header brand colour - the platform default accent.
+ #: Kept module-level (not configurable in this MVP) so every PDF stays
+diff --git a/backend/app/modules/boq/router.py b/backend/app/modules/boq/router.py
+index 6012910b8..2608371cd 100644
+--- a/backend/app/modules/boq/router.py
++++ b/backend/app/modules/boq/router.py
+@@ -5520,7 +5520,7 @@ async def export_boq_gaeb(
+     # Load project for label text + currency.
+     project_repo = ProjectRepository(session)
+     project = await project_repo.get_by_id(boq_data.project_id)
+-    project_name = project.name if project else "OpenConstructionERP Project"
++    project_name = project.name if project else "KGF-Construction Project"
+     project_currency = (project.currency or "").strip()[:3].upper() if project else ""
+ 
+     # Build the schema-valid document via the pure, unit-tested builder.
+@@ -5591,7 +5591,7 @@ async def export_boq_bc3(
+     # Load project for label text + currency.
+     project_repo = ProjectRepository(session)
+     project = await project_repo.get_by_id(boq_data.project_id)
+-    project_name = project.name if project else "OpenConstructionERP Project"
++    project_name = project.name if project else "KGF-Construction Project"
+     project_currency = (project.currency or "").strip()[:3].upper() if project else ""
+ 
+     # The builder walks every line of the bill and is pure CPU, so it runs in a
+diff --git a/backend/app/modules/kg_assets/__init__.py b/backend/app/modules/kg_assets/__init__.py
+new file mode 100644
+index 000000000..8b45bf914
+--- /dev/null
++++ b/backend/app/modules/kg_assets/__init__.py
+@@ -0,0 +1,12 @@
++"""K Garden company assets: staff phone lines, company vehicles, tools and consumables with check status.
++
++One table (``oe_kg_asset``) for the three kinds, each with a photo kept under the data directory. Brought in
++from K Garden's earlier asset app (thaieurosteel.vercel.app) and shown by the asset page that replaces the
++machinery-and-equipment menu; the Equipment & Fleet module (maintenance, inspections) stays as it is.
++"""
++
++
++async def on_startup() -> None:
++    from app.modules.kg_assets.permissions import register_kg_assets_permissions
++
++    register_kg_assets_permissions()
+diff --git a/backend/app/modules/kg_assets/manifest.py b/backend/app/modules/kg_assets/manifest.py
+new file mode 100644
+index 000000000..2096dc7b8
+--- /dev/null
++++ b/backend/app/modules/kg_assets/manifest.py
+@@ -0,0 +1,19 @@
++"""K Garden company assets module manifest."""
++
++from app.core.module_loader import ModuleManifest
++
++manifest = ModuleManifest(
++    name="oe_kg_assets",
++    version="1.0.0",
++    display_name="Company Assets (K Garden)",
++    description=(
++        "Company assets in one register: staff phone lines (number, network, monthly fee), company vehicles "
++        "(plate, chassis, user, spare key, Fleet Card, GPS) and tools / consumables (quantity, photo and a "
++        "physical check status: complete, incomplete, not checked, needs re-check, with a note)."
++    ),
++    author="K Garden",
++    category="business",
++    depends=["oe_users"],
++    auto_install=True,
++    enabled=True,
++)
+diff --git a/backend/app/modules/kg_assets/models.py b/backend/app/modules/kg_assets/models.py
+new file mode 100644
+index 000000000..814f6125b
+--- /dev/null
++++ b/backend/app/modules/kg_assets/models.py
+@@ -0,0 +1,37 @@
++"""K Garden company assets ORM model: one row per phone line, vehicle or item."""
++
++from __future__ import annotations
++
++from decimal import Decimal
++
++from sqlalchemy import JSON, Boolean, Index, Numeric, String, Text
++from sqlalchemy.orm import Mapped, mapped_column
++
++from app.database import Base
++
++KINDS = ("phone", "vehicle", "item")
++CHECK_STATUSES = ("not_checked", "checked_complete", "checked_incomplete")
++
++
++class KgAsset(Base):
++    """``kind`` phone: name = holder, category = department, code = number, attributes network/monthly_fee.
++    ``kind`` vehicle: name = make/model, category = vehicle type, code = plate, attributes color/chassis_no/
++    user/spare_key/fleet_card/gps. ``kind`` item: name, category tool|consumable, quantity, check_status."""
++
++    __tablename__ = "oe_kg_asset"
++    __table_args__ = (Index("ix_kg_asset_kind_category", "kind", "category"),)
++
++    kind: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
++    name: Mapped[str] = mapped_column(String(500), nullable=False)
++    category: Mapped[str | None] = mapped_column(String(100), nullable=True)
++    code: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
++    description: Mapped[str | None] = mapped_column(Text, nullable=True)
++    quantity: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
++    check_status: Mapped[str] = mapped_column(String(30), nullable=False, default="not_checked")
++    recheck: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
++    note: Mapped[str | None] = mapped_column(Text, nullable=True)
++    attributes: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
++    photo: Mapped[str | None] = mapped_column(String(200), nullable=True)
++    # where the row came from (e.g. "thaieurosteel:item:<photo id>"): imports never make it twice
++    source_ref: Mapped[str | None] = mapped_column(String(200), nullable=True, unique=True)
++    updated_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+diff --git a/backend/app/modules/kg_assets/permissions.py b/backend/app/modules/kg_assets/permissions.py
+new file mode 100644
+index 000000000..904b428d4
+--- /dev/null
++++ b/backend/app/modules/kg_assets/permissions.py
+@@ -0,0 +1,15 @@
++"""K Garden company assets: who may see and change them."""
++
++from app.core.permissions import Role, permission_registry
++
++
++def register_kg_assets_permissions() -> None:
++    permission_registry.register_module_permissions(
++        "kg_assets",
++        {
++            "kg_assets.read": Role.VIEWER,     # everyone signed in sees the register (as in the earlier app)
++            "kg_assets.update": Role.EDITOR,   # check status, quantity, note, photo, details
++            "kg_assets.create": Role.EDITOR,
++            "kg_assets.delete": Role.MANAGER,
++        },
++    )
+diff --git a/backend/app/modules/kg_assets/router.py b/backend/app/modules/kg_assets/router.py
+new file mode 100644
+index 000000000..8d3325960
+--- /dev/null
++++ b/backend/app/modules/kg_assets/router.py
+@@ -0,0 +1,128 @@
++"""K Garden company assets API (mounted at /api/v1/kg-assets)."""
++
++from __future__ import annotations
++
++import os
++import uuid
++from pathlib import Path
++
++from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
++from fastapi.responses import FileResponse
++from sqlalchemy import func, select
++
++from app.dependencies import CurrentUserId, RequirePermission, SessionDep
++from app.modules.kg_assets.models import KgAsset
++from app.modules.kg_assets.schemas import KgAssetCreate, KgAssetResponse, KgAssetUpdate
++
++router = APIRouter(tags=["kg_assets"])
++
++PHOTO_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
++MAX_PHOTO_BYTES = 8 * 1024 * 1024
++
++
++def photo_dir() -> Path:
++    base = os.environ.get("OE_DATA_DIR") or os.environ.get("DATA_DIR") or str(Path.home() / ".openestimate")
++    d = Path(base) / "kg_assets"
++    d.mkdir(parents=True, exist_ok=True)
++    return d
++
++
++def _out(a: KgAsset) -> KgAssetResponse:
++    r = KgAssetResponse.model_validate(a)
++    r.has_photo = bool(a.photo)
++    return r
++
++
++async def _get(session, asset_id: uuid.UUID) -> KgAsset:
++    a = await session.get(KgAsset, asset_id)
++    if a is None:
++        raise HTTPException(status_code=404, detail="ไม่พบรายการทรัพย์สินนี้")
++    return a
++
++
++@router.get("/", response_model=list[KgAssetResponse], dependencies=[Depends(RequirePermission("kg_assets.read"))])
++async def list_assets(session: SessionDep, kind: str | None = Query(default=None)) -> list[KgAssetResponse]:
++    q = select(KgAsset).order_by(KgAsset.kind, KgAsset.category, KgAsset.name)
++    if kind:
++        q = q.where(KgAsset.kind == kind)
++    return [_out(a) for a in (await session.execute(q)).scalars()]
++
++
++@router.get("/summary", dependencies=[Depends(RequirePermission("kg_assets.read"))])
++async def summary(session: SessionDep) -> dict:
++    """Counts per kind, category and check status (the page's summary cards)."""
++    rows = (await session.execute(
++        select(KgAsset.kind, KgAsset.category, KgAsset.check_status, func.count()).group_by(
++            KgAsset.kind, KgAsset.category, KgAsset.check_status)
++    )).all()
++    out: dict = {}
++    for kind, category, check, n in rows:
++        k = out.setdefault(kind, {"total": 0, "by_category": {}, "by_check": {}})
++        k["total"] += n
++        k["by_category"][category or ""] = k["by_category"].get(category or "", 0) + n
++        k["by_check"][check] = k["by_check"].get(check, 0) + n
++    return out
++
++
++@router.post("/", response_model=KgAssetResponse, status_code=201,
++             dependencies=[Depends(RequirePermission("kg_assets.create"))])
++async def create_asset(data: KgAssetCreate, session: SessionDep, user_id: CurrentUserId) -> KgAssetResponse:
++    if data.source_ref:
++        existing = (await session.execute(select(KgAsset).where(KgAsset.source_ref == data.source_ref))).scalar_one_or_none()
++        if existing is not None:
++            raise HTTPException(status_code=409, detail=f"มีรายการนี้แล้ว ({data.source_ref})")
++    a = KgAsset(**data.model_dump(), updated_by=str(user_id))
++    session.add(a)
++    await session.flush()
++    await session.refresh(a)
++    return _out(a)
++
++
++@router.patch("/{asset_id}", response_model=KgAssetResponse, dependencies=[Depends(RequirePermission("kg_assets.update"))])
++async def update_asset(asset_id: uuid.UUID, data: KgAssetUpdate, session: SessionDep, user_id: CurrentUserId) -> KgAssetResponse:
++    a = await _get(session, asset_id)
++    for field, value in data.model_dump(exclude_unset=True).items():
++        setattr(a, field, value)
++    a.updated_by = str(user_id)
++    await session.flush()
++    await session.refresh(a)
++    return _out(a)
++
++
++@router.delete("/{asset_id}", status_code=204, dependencies=[Depends(RequirePermission("kg_assets.delete"))])
++async def delete_asset(asset_id: uuid.UUID, session: SessionDep) -> Response:
++    a = await _get(session, asset_id)
++    if a.photo:
++        (photo_dir() / a.photo).unlink(missing_ok=True)
++    await session.delete(a)
++    await session.flush()
++    return Response(status_code=status.HTTP_204_NO_CONTENT)
++
++
++@router.put("/{asset_id}/photo", response_model=KgAssetResponse, dependencies=[Depends(RequirePermission("kg_assets.update"))])
++async def put_photo(asset_id: uuid.UUID, session: SessionDep, user_id: CurrentUserId, file: UploadFile = File(...)) -> KgAssetResponse:
++    a = await _get(session, asset_id)
++    ext = PHOTO_TYPES.get((file.content_type or "").lower())
++    if not ext:
++        raise HTTPException(status_code=415, detail="รองรับเฉพาะรูป JPG, PNG หรือ WebP")
++    data = await file.read(MAX_PHOTO_BYTES + 1)
++    if len(data) > MAX_PHOTO_BYTES:
++        raise HTTPException(status_code=413, detail="รูปใหญ่เกิน 8 MB")
++    name = f"{a.id}-{uuid.uuid4().hex[:8]}{ext}"
++    (photo_dir() / name).write_bytes(data)
++    if a.photo:
++        (photo_dir() / a.photo).unlink(missing_ok=True)
++    a.photo = name
++    a.updated_by = str(user_id)
++    await session.flush()
++    await session.refresh(a)
++    return _out(a)
++
++
++@router.get("/{asset_id}/photo", dependencies=[Depends(RequirePermission("kg_assets.read"))])
++async def get_photo(asset_id: uuid.UUID, session: SessionDep) -> FileResponse:
++    a = await _get(session, asset_id)
++    path = photo_dir() / (a.photo or "")
++    if not a.photo or not path.is_file():
++        raise HTTPException(status_code=404, detail="ยังไม่มีรูป")
++    return FileResponse(path, headers={"Cache-Control": "private, max-age=86400"})
+diff --git a/backend/app/modules/kg_assets/schemas.py b/backend/app/modules/kg_assets/schemas.py
+new file mode 100644
+index 000000000..bf013f513
+--- /dev/null
++++ b/backend/app/modules/kg_assets/schemas.py
+@@ -0,0 +1,63 @@
++"""K Garden company assets: request and response shapes."""
++
++from __future__ import annotations
++
++import uuid
++from datetime import datetime
++from decimal import Decimal
++from typing import Any, Literal
++
++from pydantic import BaseModel, ConfigDict, Field
++
++Kind = Literal["phone", "vehicle", "item"]
++CheckStatus = Literal["not_checked", "checked_complete", "checked_incomplete"]
++
++
++class KgAssetCreate(BaseModel):
++    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
++
++    kind: Kind
++    name: str = Field(..., min_length=1, max_length=500)
++    category: str | None = Field(default=None, max_length=100)
++    code: str | None = Field(default=None, max_length=100)
++    description: str | None = Field(default=None, max_length=5000)
++    quantity: Decimal | None = Field(default=None, ge=0)
++    check_status: CheckStatus = "not_checked"
++    recheck: bool = False
++    note: str | None = Field(default=None, max_length=2000)
++    attributes: dict[str, Any] = Field(default_factory=dict)
++    source_ref: str | None = Field(default=None, max_length=200)
++
++
++class KgAssetUpdate(BaseModel):
++    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
++
++    name: str | None = Field(default=None, min_length=1, max_length=500)
++    category: str | None = Field(default=None, max_length=100)
++    code: str | None = Field(default=None, max_length=100)
++    description: str | None = Field(default=None, max_length=5000)
++    quantity: Decimal | None = Field(default=None, ge=0)
++    check_status: CheckStatus | None = None
++    recheck: bool | None = None
++    note: str | None = Field(default=None, max_length=2000)
++    attributes: dict[str, Any] | None = None
++
++
++class KgAssetResponse(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: uuid.UUID
++    kind: str
++    name: str
++    category: str | None = None
++    code: str | None = None
++    description: str | None = None
++    quantity: Decimal | None = None
++    check_status: str
++    recheck: bool
++    note: str | None = None
++    attributes: dict[str, Any] = {}
++    has_photo: bool = False
++    source_ref: str | None = None
++    created_at: datetime
++    updated_at: datetime
+diff --git a/backend/app/modules/notifications/dispatcher.py b/backend/app/modules/notifications/dispatcher.py
+index 5e8f98994..cc89a74e9 100644
+--- a/backend/app/modules/notifications/dispatcher.py
++++ b/backend/app/modules/notifications/dispatcher.py
+@@ -157,7 +157,7 @@ async def _on_dispatch_email(event: Event) -> None:
+             etitle = render_template(etitle_key, ectx) or etype
+             lines.append(f"  • {etitle}")
+         body_text = (body_text + "\n" + "\n".join(lines)).strip()
+-        subject = f"OpenConstructionERP digest - {len(payload.get('events') or [])} updates"
++        subject = f"KGF-Construction digest - {len(payload.get('events') or [])} updates"
+ 
+     html_body = _render_email_html(name, subject, body_text, payload.get("action_url"))
+ 
+@@ -205,7 +205,7 @@ def _render_email_html(
+             f'<p style="margin:24px 0"><a href="{safe_url}" '
+             f'style="background:#2563eb;color:#fff;padding:10px 18px;'
+             f'text-decoration:none;border-radius:6px;display:inline-block">'
+-            f"Open in OpenConstructionERP</a></p>"
++            f"Open in KGF-Construction</a></p>"
+         )
+     return (
+         f'<div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;'
+diff --git a/backend/app/modules/reporting/report_translations.py b/backend/app/modules/reporting/report_translations.py
+index d9aca6da5..cde7554c5 100644
+--- a/backend/app/modules/reporting/report_translations.py
++++ b/backend/app/modules/reporting/report_translations.py
+@@ -93,7 +93,7 @@ _STRINGS: dict[str, dict[str, str]] = {
+             "This report was generated with an empty data snapshot. "
+             "Verify that the source modules returned data for the selected project."
+         ),
+-        "footer_generated_by": "Generated by OpenConstructionERP at {timestamp}.",
++        "footer_generated_by": "Generated by KGF-Construction at {timestamp}.",
+         "worksheet_name": "Report",
+         "pdf_subject": "Project Report",
+         "overall_progress": "Overall Progress",
+@@ -128,7 +128,7 @@ _STRINGS: dict[str, dict[str, str]] = {
+             "Dieser Bericht wurde mit einem leeren Daten-Snapshot erstellt. "
+             "Prüfen Sie, ob die Quellmodule Daten für das gewählte Projekt geliefert haben."
+         ),
+-        "footer_generated_by": "Erstellt von OpenConstructionERP am {timestamp}.",
++        "footer_generated_by": "Erstellt von KGF-Construction am {timestamp}.",
+         "worksheet_name": "Bericht",
+         "pdf_subject": "Projektbericht",
+         "overall_progress": "Gesamtfortschritt",
+@@ -163,7 +163,7 @@ _STRINGS: dict[str, dict[str, str]] = {
+             "Отчет сформирован на пустом снимке данных. Проверьте, вернули ли "
+             "исходные модули данные по выбранному проекту."
+         ),
+-        "footer_generated_by": "Сформировано в OpenConstructionERP {timestamp}.",
++        "footer_generated_by": "Сформировано в KGF-Construction {timestamp}.",
+         "worksheet_name": "Отчет",
+         "pdf_subject": "Отчет по проекту",
+         "overall_progress": "Общий прогресс",
+diff --git a/backend/app/modules/tendering/pdf_documents.py b/backend/app/modules/tendering/pdf_documents.py
+index f9e252677..7d8e13540 100644
+--- a/backend/app/modules/tendering/pdf_documents.py
++++ b/backend/app/modules/tendering/pdf_documents.py
+@@ -272,7 +272,7 @@ def _document(buffer: io.BytesIO, title: str, *, letterhead_on_first_page: bool
+     if meta["author"] == DEFAULT_BRAND:
+         # An unbranded workspace keeps the properties these letters always had.
+         meta = {
+-            "author": "OpenConstructionERP",
++            "author": "KGF-Construction",
+             "subject": "Tender decision · DDC-CWICR-OE",
+             "creator": "OpenConstructionERP · DataDrivenConstruction",
+             "producer": "OpenConstructionERP / reportlab · datadrivenconstruction.io",
+diff --git a/backend/app/modules/users/kgarden_access.py b/backend/app/modules/users/kgarden_access.py
+index 929862778..550f154c2 100644
+--- a/backend/app/modules/users/kgarden_access.py
++++ b/backend/app/modules/users/kgarden_access.py
+@@ -253,7 +253,7 @@ async def watch_access(every_seconds: float) -> None:
+ _task: asyncio.Task | None = None
+ 
+ 
+-def setup_problem(oidc_enabled: bool, env_file: dict[str, str | None]) -> str | None:
++def setup_problem(oidc_enabled: bool, env_file: dict[str, str | None], keycloak: bool = False) -> str | None:
+     """Why central access would not work as set up, or None when it is fine.
+ 
+     The rest of the app reads ``backend/.env`` itself, but this module reads the process
+@@ -275,7 +275,9 @@ def setup_problem(oidc_enabled: bool, env_file: dict[str, str | None]) -> str |
+                 "does not end their sessions here"
+             )
+         return None
+-    if not os.environ.get("KGARDEN_ACCESS_API_KEY"):
++    # K Garden through Keycloak (OIDC_MATCH_EMPLOYEE_CODE): the access sync switches accounts off and
++    # changes roles here itself, so the ERPNext poller is not needed.
++    if not keycloak and not os.environ.get("KGARDEN_ACCESS_API_KEY"):
+         return (
+             "KGARDEN_ACCESS_API_KEY is not set: access removed or changed in ERPNext will not end "
+             "sessions here until the person signs in again"
+@@ -291,7 +293,8 @@ def _warn_on_setup_problem() -> None:
+     env_file: dict[str, str | None] = {}
+     for path in _find_env_file():
+         env_file = {**dotenv_values(path), **env_file}  # backend/.env wins, as in Settings
+-    problem = setup_problem(bool(get_settings().oidc_enabled), env_file)
++    settings = get_settings()
++    problem = setup_problem(bool(settings.oidc_enabled), env_file, bool(settings.oidc_match_employee_code))
+     if problem:
+         logger.warning("K Garden access: %s", problem)
+ 
+diff --git a/backend/app/modules/users/models.py b/backend/app/modules/users/models.py
+index 23078672b..90180665e 100644
+--- a/backend/app/modules/users/models.py
++++ b/backend/app/modules/users/models.py
+@@ -37,10 +37,10 @@ class User(Base):
+     # this timestamp are considered invalid - see dependencies.get_current_user.
+     # Used to invalidate existing sessions on password change.
+     password_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+-    # Set when an admin chose this password (a new account, an IT reset); the
+-    # person must replace it with their own before doing anything else. See
+-    # dependencies.get_current_user_payload; cleared by change_password.
+-    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
++    # Set when an admin chose this password (a new account, an IT reset); the
++    # person must replace it with their own before doing anything else. See
++    # dependencies.get_current_user_payload; cleared by change_password.
++    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+     # GDPR Art. 17 erasure marker. When the account holder self-erases via
+     # DELETE /api/v1/users/me the row is anonymised in place (PII nulled,
+     # password hash invalidated, is_active flipped False) rather than hard
+@@ -176,6 +176,9 @@ class UserSession(Base):
+     # names one session, indexed because every authenticated request looks a
+     # token up by it.
+     sid: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
++    # K Garden: the Keycloak session (its ``sid``) this login came from, so Keycloak's back-channel
++    # logout (someone signs out anywhere in K Garden) revokes it. Empty for password logins.
++    oidc_sid: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+     user_id: Mapped[uuid.UUID] = mapped_column(
+         GUID(),
+         ForeignKey("oe_users_user.id", ondelete="CASCADE"),
+diff --git a/backend/app/modules/users/router.py b/backend/app/modules/users/router.py
+index 071c73917..3b1ea1b84 100644
+--- a/backend/app/modules/users/router.py
++++ b/backend/app/modules/users/router.py
+@@ -34,10 +34,11 @@ Endpoints:
+     PATCH /{id}                 - Update user (admin only)
+ """
+ 
++import logging
+ import uuid
+ from typing import Any, Literal
+ 
+-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
++from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+ from pydantic import BaseModel
+ 
+ from app.core.demo_accounts import DEMO_ACCOUNT_EMAILS
+@@ -52,7 +53,7 @@ from app.dependencies import (
+     SettingsDep,
+ )
+ from app.modules.users.schemas import (
+-    AdminPasswordReset,
++    AdminPasswordReset,
+     AdminUserCreate,
+     APIKeyCreate,
+     APIKeyCreatedResponse,
+@@ -185,6 +186,8 @@ class TourStatePayload(BaseModel):
+     tours: dict[str, TourStateEntry]
+ 
+ 
++logger = logging.getLogger(__name__)
++
+ router = APIRouter(tags=["users"])
+ 
+ 
+@@ -435,6 +438,38 @@ async def refresh(
+ # ── OIDC / Keycloak authentication ─────────────────────────────────────────
+ 
+ 
++def _oidc_url(url: str, *, for_server: bool) -> str:
++    """Move a provider address between the browser's issuer and the server's internal one.
++
++    K Garden runs Keycloak at an address browsers use (``oidc_issuer_url``) that a container may not
++    reach; ``oidc_internal_issuer_url`` is the same Keycloak as this server reaches it. Keycloak may
++    answer discovery with either host, so both directions are mapped.
++    """
++    from app.config import get_settings
++
++    s = get_settings()
++    public = s.oidc_issuer_url.rstrip("/")
++    internal = (s.oidc_internal_issuer_url or "").rstrip("/")
++    if not url or not internal or internal == public:
++        return url
++    if for_server and url.startswith(public):
++        return internal + url[len(public) :]
++    if not for_server and url.startswith(internal):
++        return public + url[len(internal) :]
++    return url
++
++
++async def _oidc_discovery(client) -> dict:
++    from app.config import get_settings
++
++    s = get_settings()
++    base = (s.oidc_internal_issuer_url or s.oidc_issuer_url).rstrip("/")
++    resp = await client.get(f"{base}/.well-known/openid-configuration")
++    if resp.status_code != 200:
++        raise HTTPException(status_code=502, detail="Could not reach OIDC provider.")
++    return resp.json()
++
++
+ @router.get("/auth/oidc/config/")
+ async def oidc_config() -> dict:
+     """Return OIDC configuration for the frontend login page.
+@@ -450,24 +485,102 @@ async def oidc_config() -> dict:
+     # The provider's authorization endpoint from its discovery document, so the login page works
+     # with any OIDC provider (ERPNext / K Garden core, Keycloak, ...), not only Keycloak's path.
+     authorization_endpoint = ""
++    end_session_endpoint = ""
+     import httpx
+ 
+     try:
+         async with httpx.AsyncClient(timeout=5) as client:
+-            disc = await client.get(f"{s.oidc_issuer_url.rstrip('/')}/.well-known/openid-configuration")
+-            if disc.status_code == 200:
+-                authorization_endpoint = disc.json().get("authorization_endpoint", "")
+-    except httpx.HTTPError:
++            disc = await _oidc_discovery(client)
++            authorization_endpoint = _oidc_url(disc.get("authorization_endpoint", ""), for_server=False)
++            end_session_endpoint = _oidc_url(disc.get("end_session_endpoint", ""), for_server=False)
++    except (httpx.HTTPError, HTTPException, ValueError):
+         pass
+     return {
+         "enabled": True,
+         "issuer_url": s.oidc_issuer_url,
+         "authorization_endpoint": authorization_endpoint,
++        "end_session_endpoint": end_session_endpoint,
+         "client_id": s.oidc_client_id,
+         "scopes": s.oidc_scopes,
++        "prompt": s.oidc_prompt,
++        # K Garden: the login page goes straight to the K Garden sign-in (password only via ?local=1)
++        "kgarden": bool(s.oidc_match_employee_code),
+     }
+ 
+ 
++async def _verified_id_token(client, disc: dict, tokens: dict, nonce: str) -> dict:
++    """The id_token's claims, signature checked with the provider's keys, issuer, audience and nonce."""
++    from jose import JWTError, jwt
++
++    from app.config import get_settings
++
++    s = get_settings()
++    raw = tokens.get("id_token") or ""
++    if not raw:
++        raise HTTPException(status_code=401, detail="OIDC provider returned no id_token.")
++    keys = await client.get(_oidc_url(disc["jwks_uri"], for_server=True))
++    if keys.status_code != 200:
++        raise HTTPException(status_code=502, detail="Could not read the OIDC provider's keys.")
++    issuers = {s.oidc_issuer_url.rstrip("/"), str(disc.get("issuer", "")).rstrip("/")}
++    claims: dict | None = None
++    for issuer in issuers:
++        try:
++            claims = jwt.decode(
++                raw,
++                keys.json(),
++                algorithms=["RS256", "ES256", "PS256"],
++                audience=s.oidc_client_id,
++                issuer=issuer,
++                access_token=tokens.get("access_token"),
++            )
++            break
++        except JWTError:
++            continue
++    if claims is None:
++        raise HTTPException(status_code=401, detail="The sign-in answer could not be verified.")
++    if not nonce or claims.get("nonce") != nonce:
++        raise HTTPException(status_code=401, detail="The sign-in expired or did not start here. Please try again.")
++    return claims
++
++
++BACKCHANNEL_EVENT = "http://schemas.openid.net/event/backchannel-logout"
++
++
++@router.post("/auth/oidc/backchannel-logout/")
++async def oidc_backchannel_logout(request: Request, service: UserService = Depends(_get_service)) -> Response:
++    """K Garden: Keycloak calls this (server to server) when a K Garden session ends anywhere - the home
++    page's sign-out, another app's sign-out, an admin ending it. The signed logout_token names the Keycloak
++    session (``sid``); every ConstructionERP session opened from it is revoked, so the next request from
++    that browser is refused and goes back to the K Garden sign-in. OpenID Connect Back-Channel Logout 1.0."""
++    import httpx
++    from jose import JWTError, jwt
++
++    from app.config import get_settings
++
++    s = get_settings()
++    form = await request.form()
++    raw = str(form.get("logout_token") or "")
++    if not s.oidc_enabled or not s.oidc_issuer_url or not raw:
++        raise HTTPException(status_code=400, detail="invalid_request")
++    async with httpx.AsyncClient(timeout=15.0) as client:
++        disc = await _oidc_discovery(client)
++        keys = await client.get(_oidc_url(disc["jwks_uri"], for_server=True))
++    claims: dict | None = None
++    for issuer in {s.oidc_issuer_url.rstrip("/"), str(disc.get("issuer", "")).rstrip("/")}:
++        try:
++            claims = jwt.decode(raw, keys.json(), algorithms=["RS256", "ES256", "PS256"],
++                                audience=s.oidc_client_id, issuer=issuer, options={"verify_at_hash": False})
++            break
++        except JWTError:
++            continue
++    if claims is None or BACKCHANNEL_EVENT not in (claims.get("events") or {}) or "nonce" in claims or not claims.get("sid"):
++        logger.info("K Garden back-channel logout refused: token not valid")
++        raise HTTPException(status_code=400, detail="invalid_request")
++    ended = await service.revoke_oidc_sessions(str(claims["sid"]))
++    logger.info("K Garden back-channel logout: %d session(s) ended", ended)
++    return Response(status_code=200, headers={"Cache-Control": "no-store"})
++
++
+ @router.post("/auth/oidc/callback/", response_model=TokenResponse)
+ async def oidc_callback(
+     request: Request,
+@@ -483,6 +596,11 @@ async def oidc_callback(
+     2. Validates the ID token signature and claims.
+     3. Finds or creates a local User matched by ``oidc_sub``.
+     4. Issues local JWT access + refresh tokens.
++
++    K Garden (``oidc_match_employee_code``): the verified id_token's claims are used (Keycloak's
++    userinfo refuses a token issued for the browser's address when asked at the internal one), the
++    person is matched to an existing account by employee code, and role and projects come from the
++    kg_* claims the K Garden access sync puts in Keycloak.
+     """
+     from app.config import get_settings
+ 
+@@ -498,17 +616,12 @@ async def oidc_callback(
+ 
+     import httpx
+ 
+-    # Discover provider endpoints
+     async with httpx.AsyncClient(timeout=10) as client:
+-        well_known = f"{s.oidc_issuer_url.rstrip('/')}/.well-known/openid-configuration"
+-        disc_resp = await client.get(well_known)
+-        if disc_resp.status_code != 200:
+-            raise HTTPException(status_code=502, detail="Could not reach OIDC provider.")
+-        disc = disc_resp.json()
++        disc = await _oidc_discovery(client)
+ 
+         # Exchange code for tokens
+         token_resp = await client.post(
+-            disc["token_endpoint"],
++            _oidc_url(disc["token_endpoint"], for_server=True),
+             data={
+                 "grant_type": "authorization_code",
+                 "code": code,
+@@ -518,20 +631,47 @@ async def oidc_callback(
+             },
+         )
+         if token_resp.status_code != 200:
++            logger.warning("OIDC token exchange refused: %s", token_resp.status_code)
+             raise HTTPException(status_code=401, detail="OIDC token exchange failed.")
+         tokens = token_resp.json()
+ 
+-        # Fetch userinfo
+-        userinfo_resp = await client.get(
+-            disc["userinfo_endpoint"],
+-            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+-        )
+-        if userinfo_resp.status_code != 200:
+-            raise HTTPException(status_code=401, detail="Could not fetch user info from OIDC provider.")
+-        userinfo = userinfo_resp.json()
++        if s.oidc_match_employee_code:
++            userinfo = await _verified_id_token(client, disc, tokens, str(body.get("nonce") or ""))
++        else:
++            # Fetch userinfo
++            userinfo_resp = await client.get(
++                _oidc_url(disc["userinfo_endpoint"], for_server=True),
++                headers={"Authorization": f"Bearer {tokens['access_token']}"},
++            )
++            if userinfo_resp.status_code != 200:
++                raise HTTPException(status_code=401, detail="Could not fetch user info from OIDC provider.")
++            userinfo = userinfo_resp.json()
+ 
+     from app.modules.users import kgarden_access
+ 
++    if s.oidc_match_employee_code:
++        from app.modules.users.schemas import normalize_employee_code
++
++        sub = str(userinfo.get("sub") or "")
++        employee_code = normalize_employee_code(
++            str(userinfo.get("kg_employee_code") or userinfo.get("preferred_username") or "")
++        )
++        if not sub or not employee_code:
++            raise HTTPException(status_code=400, detail="OIDC provider did not return the employee code.")
++        role = kgarden_access.role_for(userinfo) if kgarden_access.is_kgarden(userinfo) else None
++        result = await service.oidc_login_employee_code(
++            oidc_sub=sub,
++            oidc_issuer=s.oidc_issuer_url,
++            employee_code=employee_code,
++            role=role,
++            oidc_sid=str(userinfo.get("sid") or "") or None,
++        )
++        if role is not None:
++            await kgarden_access.sync_projects_for(service.session, sub, kgarden_access.project_ids(userinfo))
++        logger.info("K Garden sign-in: employee %s (role %s)", employee_code, role or "unchanged")
++        result.id_token = tokens.get("id_token")
++        return result
++
+     kgarden = kgarden_access.is_kgarden(userinfo)
+     sub = kgarden_access.subject(userinfo) if kgarden else userinfo.get("sub", "")
+     email = userinfo.get("email", "")
+@@ -702,7 +842,7 @@ async def reset_password(
+     return await service.reset_password(data)
+ 
+ 
+-
++
+ # ── Current user ───────────────────────────────────────────────────────────
+ 
+ 
+@@ -1698,22 +1838,22 @@ async def update_user(
+     return redact_model(UserResponse.model_validate(user), subject_id=user.id, viewer_id=viewer_id)
+ 
+ 
+-@router.post(
+-    "/{user_id}/reset-password/",
+-    response_model=UserResponse,
+-    dependencies=[Depends(RequirePermission("users.update"))],
+-)
+-async def admin_reset_password(
+-    user_id: uuid.UUID,
+-    data: AdminPasswordReset,
+-    viewer_id: CurrentUserId,
+-    service: UserService = Depends(_get_service),
+-) -> UserResponse:
+-    """Admin sets a temporary password; the person picks their own at next sign-in."""
+-    user = await service.admin_reset_password(user_id, data.new_password)
+-    return redact_model(UserResponse.model_validate(user), subject_id=user.id, viewer_id=viewer_id)
+-
+-
++@router.post(
++    "/{user_id}/reset-password/",
++    response_model=UserResponse,
++    dependencies=[Depends(RequirePermission("users.update"))],
++)
++async def admin_reset_password(
++    user_id: uuid.UUID,
++    data: AdminPasswordReset,
++    viewer_id: CurrentUserId,
++    service: UserService = Depends(_get_service),
++) -> UserResponse:
++    """Admin sets a temporary password; the person picks their own at next sign-in."""
++    user = await service.admin_reset_password(user_id, data.new_password)
++    return redact_model(UserResponse.model_validate(user), subject_id=user.id, viewer_id=viewer_id)
++
++
+ @router.delete(
+     "/{user_id}/",
+     status_code=204,
+diff --git a/backend/app/modules/users/schemas.py b/backend/app/modules/users/schemas.py
+index 42f885394..dbe0e1b60 100644
+--- a/backend/app/modules/users/schemas.py
++++ b/backend/app/modules/users/schemas.py
+@@ -125,6 +125,8 @@ class TokenResponse(BaseModel):
+     refresh_token: str
+     token_type: str = "bearer"
+     expires_in: int  # seconds
++    # K Garden: the OIDC id_token, so signing out can end the Keycloak session (id_token_hint)
++    id_token: str | None = None
+ 
+ 
+ class SessionResponse(BaseModel):
+diff --git a/backend/app/modules/users/service.py b/backend/app/modules/users/service.py
+index 27960a803..eae1d7b5d 100644
+--- a/backend/app/modules/users/service.py
++++ b/backend/app/modules/users/service.py
+@@ -24,7 +24,7 @@ from sqlalchemy import select, update
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+ from app.config import Settings
+-from app.core.demo_accounts import DEMO_ACCOUNT_EMAILS, DEMO_EMPLOYEE_CODES
++from app.core.demo_accounts import DEMO_ACCOUNT_EMAILS, DEMO_EMPLOYEE_CODES
+ from app.core.email import get_email_service
+ from app.core.events import event_bus
+ from app.core.jwt_keys import decode_jwt, encode_jwt
+@@ -159,10 +159,10 @@ def create_access_token(
+     }
+     if sid:
+         payload["sid"] = sid
+-    # A password an admin set must be replaced before anything else: the client
+-    # sends the user to the change-password screen while this claim is present.
+-    if getattr(user, "must_change_password", False):
+-        payload["pwd_change"] = True
++    # A password an admin set must be replaced before anything else: the client
++    # sends the user to the change-password screen while this claim is present.
++    if getattr(user, "must_change_password", False):
++        payload["pwd_change"] = True
+     if extra_claims:
+         payload.update(extra_claims)
+     return encode_jwt(payload, settings)
+@@ -276,7 +276,7 @@ class UserService:
+ 
+     # ── Sessions ───────────────────────────────────────────────────────
+ 
+-    async def _issue_token_pair(self, user: User, *, sid: str | None = None) -> TokenResponse:
++    async def _issue_token_pair(self, user: User, *, sid: str | None = None, oidc_sid: str | None = None) -> TokenResponse:
+         """Mint an access/refresh pair belonging to one revocable session.
+ 
+         The single place in this service that mints a pair. Every endpoint
+@@ -291,14 +291,14 @@ class UserService:
+         multiply rows or escape a revocation: the new pair carries the same
+         name as the old, so the row that refuses one refuses the other.
+         """
+-        sid = await self._open_session(user) if sid is None else await self._extend_session(sid, user)
++        sid = await self._open_session(user, oidc_sid=oidc_sid) if sid is None else await self._extend_session(sid, user)
+         return TokenResponse(
+             access_token=create_access_token(user, self.settings, sid=sid),
+             refresh_token=create_refresh_token(user, self.settings, sid=sid),
+             expires_in=self.settings.jwt_expire_minutes * 60,
+         )
+ 
+-    async def _open_session(self, user: User) -> str:
++    async def _open_session(self, user: User, *, oidc_sid: str | None = None) -> str:
+         """Record a new session and return the ``sid`` its tokens will carry.
+ 
+         Flushed rather than left pending so the insert is ordered before the
+@@ -314,6 +314,7 @@ class UserService:
+         self.session.add(
+             UserSession(
+                 sid=sid,
++                oidc_sid=oidc_sid or None,
+                 user_id=user.id,
+                 # The refresh horizon, matching the refresh token minted with
+                 # it. Also the pruning boundary, so it must never be shorter
+@@ -438,18 +439,18 @@ class UserService:
+         _s = _get_settings()
+         mode = getattr(_s, "registration_mode", "open") or "open"
+ 
+-        # With employee-ID-only login every account is created by an admin (IT):
+-        # a self-registered account would have no employee code and could never
+-        # sign in.
+-        if _s.login_employee_code_only:
+-            raise HTTPException(
+-                status_code=status.HTTP_403_FORBIDDEN,
+-                detail=(
+-                    "Self-registration is disabled. Ask an administrator for an account, "
+-                    "or create the first one with 'openconstructionerp create-admin'."
+-                ),
+-            )
+-
++        # With employee-ID-only login every account is created by an admin (IT):
++        # a self-registered account would have no employee code and could never
++        # sign in.
++        if _s.login_employee_code_only:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail=(
++                    "Self-registration is disabled. Ask an administrator for an account, "
++                    "or create the first one with 'openconstructionerp create-admin'."
++                ),
++            )
++
+         # "First real user becomes admin" bootstrap, only on a genuinely fresh
+         # install: no real user row at all (active or not) and no real active
+         # admin. Seeded demo accounts and the desktop owner are not real users,
+@@ -568,13 +569,13 @@ class UserService:
+ 
+     # ── Admin: create user (BUG-USERS-CREATE) ──────────────────────────
+ 
+-    async def admin_create(self, data: AdminUserCreate, *, must_change_password: bool = True) -> User:
++    async def admin_create(self, data: AdminUserCreate, *, must_change_password: bool = True) -> User:
+         """Admin-only: create a user with an arbitrary role / active state.
+ 
+-        The admin chose the password, so by default the person must replace
+-        it with their own at first sign-in. The ``create-admin`` CLI passes
+-        ``False``: there the operator is setting up their own account.
+-
++        The admin chose the password, so by default the person must replace
++        it with their own at first sign-in. The ``create-admin`` CLI passes
++        ``False``: there the operator is setting up their own account.
++
+         Bypasses the public-registration policy (default-to-viewer, dormant
+         in gated modes, first-real-user-becomes-admin). The router gates
+         this behind ``RequirePermission("users.create")`` (admin only) and
+@@ -583,14 +584,14 @@ class UserService:
+ 
+         Raises:
+             HTTPException 409 if the email is already registered.
+-            HTTPException 422 if employee-ID-only login is on and no employee
+-                code was given (the account could never sign in).
++            HTTPException 422 if employee-ID-only login is on and no employee
++                code was given (the account could never sign in).
+         """
+-        if self.settings.login_employee_code_only and not data.employee_code:
+-            raise HTTPException(
+-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+-                detail="Employee code is required: staff sign in with their employee ID",
+-            )
++        if self.settings.login_employee_code_only and not data.employee_code:
++            raise HTTPException(
++                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
++                detail="Employee code is required: staff sign in with their employee ID",
++            )
+         if data.email is not None and await self.user_repo.email_exists(data.email):
+             raise HTTPException(
+                 status_code=status.HTTP_409_CONFLICT,
+@@ -618,7 +619,7 @@ class UserService:
+             role=data.role,
+             locale=data.locale,
+             is_active=data.is_active,
+-            must_change_password=must_change_password,
++            must_change_password=must_change_password,
+             # metadata_ is the mapped attribute; metadata= would be dropped.
+             metadata_={"registration": {"created_by": "admin"}},
+         )
+@@ -682,23 +683,23 @@ class UserService:
+             # through to the real password-verify path instead of the shortcut.
+             and _demo_login_enabled()
+         )
+-        code_only = _get_settings().login_employee_code_only
+-        if _demo_allowed:
+-            # The demo accounts' employee IDs take the same shortcut as their
+-            # emails; with employee-ID-only login the emails do not.
+-            demo_email = DEMO_EMPLOYEE_CODES.get(email_norm.upper())
+-            if demo_email is None and not code_only and email_norm in _DEMO_EMAIL_WHITELIST:
+-                demo_email = email_norm
+-            if demo_email is not None:
+-                return await self.demo_login(demo_email)
++        code_only = _get_settings().login_employee_code_only
++        if _demo_allowed:
++            # The demo accounts' employee IDs take the same shortcut as their
++            # emails; with employee-ID-only login the emails do not.
++            demo_email = DEMO_EMPLOYEE_CODES.get(email_norm.upper())
++            if demo_email is None and not code_only and email_norm in _DEMO_EMAIL_WHITELIST:
++                demo_email = email_norm
++            if demo_email is not None:
++                return await self.demo_login(demo_email)
+ 
+         # The identifier is an email when it has an "@", otherwise an employee
+         # ID (รหัสพนักงาน). Both miss the same way, so the error does not tell
+-        # which kind of account exists. With employee-ID-only login an email
+-        # finds no account, through the same dummy check as a wrong ID.
++        # which kind of account exists. With employee-ID-only login an email
++        # finds no account, through the same dummy check as a wrong ID.
+         identifier = (data.email or "").strip()
+         if "@" in identifier:
+-            user = None if code_only else await self.user_repo.get_by_email(identifier)
++            user = None if code_only else await self.user_repo.get_by_email(identifier)
+         else:
+             user = await self.user_repo.get_by_employee_code(identifier)
+ 
+@@ -1054,6 +1055,60 @@ class UserService:
+ 
+         return await self._issue_token_pair(user)
+ 
++    async def oidc_login_employee_code(
++        self,
++        *,
++        oidc_sub: str,
++        oidc_issuer: str,
++        employee_code: str,
++        role: str | None = None,
++        oidc_sid: str | None = None,
++    ) -> TokenResponse:
++        """K Garden: sign in the EXISTING account with this employee code (never by email, never created).
++
++        Accounts come from the K Garden access sync. The Keycloak subject is linked on the first sign-in
++        and must match afterwards, so another Keycloak account can never take this one over. ``role``
++        (from the K Garden claims) is applied on every sign-in. An account switched off here because
++        K Garden access was removed is switched on again by a sign-in K Garden allowed.
++        """
++        from sqlalchemy import select
++
++        from app.modules.users.models import User
++
++        user = (await self.session.execute(select(User).where(User.employee_code == employee_code))).scalar_one_or_none()
++        if user is None:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail=f"ยังไม่มีบัญชีในระบบก่อสร้างสำหรับรหัสพนักงาน {employee_code} กรุณาติดต่อผู้ดูแลระบบ",
++            )
++        if user.oidc_sub and user.oidc_sub != oidc_sub:
++            raise HTTPException(
++                status_code=status.HTTP_403_FORBIDDEN,
++                detail="บัญชีนี้ผูกกับผู้ใช้ K Garden คนอื่นอยู่ กรุณาติดต่อผู้ดูแลระบบ",
++            )
++        user.oidc_sub = oidc_sub
++        user.oidc_issuer = oidc_issuer
++        # Signing in through K Garden, the person never uses a ConstructionERP password, so the
++        # "set your own password" step (accounts an admin or the access sync created) does not apply.
++        user.must_change_password = False
++        if role:
++            user.role = role
++            user.is_active = True
++        if not user.is_active:
++            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="บัญชีนี้ถูกปิดใช้งาน")
++        await self.session.flush()
++        return await self._issue_token_pair(user, oidc_sid=oidc_sid)
++
++    async def revoke_oidc_sessions(self, oidc_sid: str) -> int:
++        """K Garden back-channel logout: end every session opened from this Keycloak session."""
++        result = await self.session.execute(
++            update(UserSession)
++            .where(UserSession.oidc_sid == oidc_sid, UserSession.revoked_at.is_(None))
++            .values(revoked_at=datetime.now(UTC))
++        )
++        await self.session.flush()
++        return result.rowcount or 0
++
+     async def refresh_tokens(self, refresh_token: str) -> TokenResponse:
+         """Issue new token pair from a valid refresh token.
+ 
+@@ -1241,7 +1296,7 @@ class UserService:
+             user.id,
+             hashed_password=hash_password(data.new_password),
+             password_changed_at=datetime.now(UTC),
+-            must_change_password=False,
++            must_change_password=False,
+         )
+ 
+         # Audit trail - security-critical event: password change via reset token.
+@@ -1373,7 +1428,7 @@ class UserService:
+             user_id,
+             hashed_password=hash_password(data.new_password),
+             password_changed_at=datetime.now(UTC),
+-            must_change_password=False,
++            must_change_password=False,
+         )
+         logger.info("Password changed for user %s", user_email)
+ 
+@@ -1389,35 +1444,35 @@ class UserService:
+         # locking an intruder out would expect revocation to work.
+         return await self._issue_token_pair(user)
+ 
+-    async def admin_reset_password(self, user_id: uuid.UUID, new_password: str) -> User:
+-        """Admin sets a temporary password for someone who forgot theirs.
+-
+-        Staff report a forgotten password to IT (Thai edition: the KGarden IT
+-        system, not an emailed link); IT sets this and reads it out to them.
+-        Bumping ``password_changed_at`` signs them out everywhere, and the flag
+-        makes them choose their own password at the next sign-in.
+-        """
+-        user = await self.get_user(user_id)
+-        if not user.is_active:
+-            raise HTTPException(
+-                status_code=status.HTTP_409_CONFLICT,
+-                detail="This account is deactivated. Reactivate it first.",
+-            )
+-        user_email = user.email
+-        await self.user_repo.update_fields(
+-            user_id,
+-            hashed_password=hash_password(new_password),
+-            password_changed_at=datetime.now(UTC),
+-            must_change_password=True,
+-        )
+-        logger.info("Password reset by an admin for user %s", user_email)
+-        await _safe_publish(
+-            "users.password_reset.by_admin",
+-            {"user_id": str(user_id), "email": user_email},
+-            source_module="oe_users",
+-        )
+-        return await self.get_user(user_id)
+-
++    async def admin_reset_password(self, user_id: uuid.UUID, new_password: str) -> User:
++        """Admin sets a temporary password for someone who forgot theirs.
++
++        Staff report a forgotten password to IT (Thai edition: the KGarden IT
++        system, not an emailed link); IT sets this and reads it out to them.
++        Bumping ``password_changed_at`` signs them out everywhere, and the flag
++        makes them choose their own password at the next sign-in.
++        """
++        user = await self.get_user(user_id)
++        if not user.is_active:
++            raise HTTPException(
++                status_code=status.HTTP_409_CONFLICT,
++                detail="This account is deactivated. Reactivate it first.",
++            )
++        user_email = user.email
++        await self.user_repo.update_fields(
++            user_id,
++            hashed_password=hash_password(new_password),
++            password_changed_at=datetime.now(UTC),
++            must_change_password=True,
++        )
++        logger.info("Password reset by an admin for user %s", user_email)
++        await _safe_publish(
++            "users.password_reset.by_admin",
++            {"user_id": str(user_id), "email": user_email},
++            source_module="oe_users",
++        )
++        return await self.get_user(user_id)
++
+     async def list_users(
+         self,
+         offset: int = 0,
+diff --git a/backend/tests/unit/test_email_service.py b/backend/tests/unit/test_email_service.py
+index 9955c1647..cc686dcba 100644
+--- a/backend/tests/unit/test_email_service.py
++++ b/backend/tests/unit/test_email_service.py
+@@ -419,7 +419,7 @@ class TestTemplates:
+     def test_wrap_contains_boilerplate(self):
+         html = wrap("Title", "<p>Body</p>")
+         assert "<!DOCTYPE html>" in html
+-        assert "OpenConstructionERP" in html
++        assert "KGF-Construction" in html
+         assert "Title" in html
+         assert "<p>Body</p>" in html
+ 
+@@ -434,7 +434,7 @@ class TestTemplates:
+             reset_url="https://x.y/r?token=T",
+             token_lifetime_minutes=45,
+         )
+-        assert "Reset your OpenConstructionERP password" in subject
++        assert "Reset your KGF-Construction password" in subject
+         assert "Alice" in html
+         assert "https://x.y/r?token=T" in html
+         assert "45 minutes" in html
+diff --git a/backend/tests/unit/test_kgarden_keycloak.py b/backend/tests/unit/test_kgarden_keycloak.py
+new file mode 100644
+index 000000000..ffb561aac
+--- /dev/null
++++ b/backend/tests/unit/test_kgarden_keycloak.py
+@@ -0,0 +1,45 @@
++"""K Garden through Keycloak: provider addresses for the browser vs this server, and the setup warning."""
++
++from __future__ import annotations
++
++import pytest
++
++from app.modules.users import kgarden_access as kg
++from app.modules.users import router
++
++
++class _S:
++    oidc_issuer_url = "http://kc.localhost:8020/realms/kgarden"
++    oidc_internal_issuer_url = "http://host.lima.internal:8025/realms/kgarden"
++
++
++@pytest.fixture
++def settings(monkeypatch):
++    s = _S()
++    monkeypatch.setattr("app.config.get_settings", lambda: s)
++    return s
++
++
++def test_server_calls_go_to_the_internal_address(settings):
++    url = "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/token"
++    assert router._oidc_url(url, for_server=True) == "http://host.lima.internal:8025/realms/kgarden/protocol/openid-connect/token"
++
++
++def test_browser_addresses_go_to_the_public_issuer(settings):
++    url = "http://host.lima.internal:8025/realms/kgarden/protocol/openid-connect/auth"
++    assert router._oidc_url(url, for_server=False) == "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/auth"
++    public = "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/logout"
++    assert router._oidc_url(public, for_server=False) == public
++
++
++def test_no_internal_address_changes_nothing(settings):
++    settings.oidc_internal_issuer_url = ""
++    url = "http://kc.localhost:8020/realms/kgarden/protocol/openid-connect/token"
++    assert router._oidc_url(url, for_server=True) == url
++
++
++def test_keycloak_mode_needs_no_erpnext_poller_key(monkeypatch):
++    monkeypatch.setenv("KGARDEN_ACCESS_ENABLED", "true")
++    monkeypatch.delenv("KGARDEN_ACCESS_API_KEY", raising=False)
++    assert kg.setup_problem(True, {}, keycloak=True) is None
++    assert "KGARDEN_ACCESS_API_KEY" in (kg.setup_problem(True, {}) or "")
+diff --git a/frontend/src/app/App.tsx b/frontend/src/app/App.tsx
+index d41154890..14ad7e9b8 100644
+--- a/frontend/src/app/App.tsx
++++ b/frontend/src/app/App.tsx
+@@ -3,7 +3,7 @@
+ import { Suspense, lazy, useState, useCallback, useEffect, useLayoutEffect, useContext, createContext } from 'react';
+ import { Routes, Route, Navigate, Outlet, useLocation, useMatch, useParams } from 'react-router-dom';
+ import { AppLayout } from './layout';
+-import { LoginPage, RegisterPage, ForgotPasswordPage, PasswordHelpPage, SetOwnPasswordPage, ResetPasswordPage, AuthedHome } from '@/features/auth';
++import { LoginPage, RegisterPage, ForgotPasswordPage, PasswordHelpPage, SetOwnPasswordPage, ResetPasswordPage, AuthedHome } from '@/features/auth';
+ // Import the lightweight BOQ pages from their source modules directly,
+ // NOT via the `@/features/boq` barrel.  The barrel re-exports
+ // `BOQEditorPage`, which statically pulls `BOQGrid` → `ag-grid-react` +
+@@ -22,7 +22,7 @@ import { AdminOnly } from '@/shared/auth/AdminOnly';
+ import GlobalSearchModal from '@/features/search/GlobalSearchModal';
+ import { useGlobalSearchStore } from '@/stores/useGlobalSearchStore';
+ import { FloatingQueuePanel } from './layout/FloatingQueuePanel';
+-import { tokenRequiresPasswordChange, useAuthStore } from '@/stores/useAuthStore';
++import { tokenRequiresPasswordChange, useAuthStore } from '@/stores/useAuthStore';
+ import { useThemeStore } from '@/stores/useThemeStore';
+ import { useBrandingStore } from '@/stores/useBrandingStore';
+ import { usePreferencesStore } from '@/stores/usePreferencesStore';
+@@ -37,6 +37,7 @@ import { getLanguageByCode } from './i18n';
+ import { initErrorLogger } from '@/shared/lib/errorLogger';
+ import { installDesktopExternalLinks } from '@/shared/lib/desktop';
+ import { SHOW_UPSTREAM_EXTRAS } from './thai/flags';
++import { KgAboutPage } from './thai/KgAboutPage';
+ import { isBlockedInThaiEdition } from './thai/editionScope';
+ import { NotInThaiEdition } from './thai/NotInThaiEdition';
+ 
+@@ -416,6 +417,9 @@ const ServicePage = lazy(() =>
+ const SubcontractorsPage = lazy(() =>
+   import('@/features/subcontractors').then((m) => ({ default: m.SubcontractorsPage }))
+ );
++const KgAssetsPage = lazy(() =>
++  import('@/features/kg-assets').then((m) => ({ default: m.KgAssetsPage }))
++);
+ const EquipmentPage = lazy(() =>
+   import('@/features/equipment').then((m) => ({ default: m.EquipmentPage }))
+ );
+@@ -816,13 +820,13 @@ function PageLoadingInline() {
+ 
+ function RequireAuth({ children }: { children: React.ReactNode }) {
+   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+-  // Signed in on a password an admin chose: nothing opens until the person
+-  // sets their own (the server refuses the calls anyway).
+-  const mustChangePassword = useAuthStore((s) => tokenRequiresPasswordChange(s.accessToken));
++  // Signed in on a password an admin chose: nothing opens until the person
++  // sets their own (the server refuses the calls anyway).
++  const mustChangePassword = useAuthStore((s) => tokenRequiresPasswordChange(s.accessToken));
+   const location = useLocation();
+-  if (isAuthenticated && mustChangePassword) {
+-    return <Navigate to="/set-password" replace />;
+-  }
++  if (isAuthenticated && mustChangePassword) {
++    return <Navigate to="/set-password" replace />;
++  }
+   if (!isAuthenticated) {
+     // Preserve intended destination so the user lands where they wanted
+     // after signing in (BUG-047). Avoids the "bookmarked /boq then sent
+@@ -834,16 +838,16 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
+   return <>{children}</>;
+ }
+ 
+-// The set-your-own-password screen: only for a sign-in still on an admin-set
+-// password; anyone else is sent where they belong.
+-function SetPasswordRoute() {
+-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+-  const mustChangePassword = useAuthStore((s) => tokenRequiresPasswordChange(s.accessToken));
+-  if (!isAuthenticated) return <Navigate to="/login" replace />;
+-  if (!mustChangePassword) return <Navigate to="/" replace />;
+-  return <SetOwnPasswordPage />;
+-}
+-
++// The set-your-own-password screen: only for a sign-in still on an admin-set
++// password; anyone else is sent where they belong.
++function SetPasswordRoute() {
++  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
++  const mustChangePassword = useAuthStore((s) => tokenRequiresPasswordChange(s.accessToken));
++  if (!isAuthenticated) return <Navigate to="/login" replace />;
++  if (!mustChangePassword) return <Navigate to="/" replace />;
++  return <SetOwnPasswordPage />;
++}
++
+ // Lets each page hand its header title up to the persistent AppShell.
+ const PageTitleContext = createContext<(title: string) => void>(() => {});
+ 
+@@ -1246,17 +1250,17 @@ export default function App() {
+         {/* Auth — public */}
+         <Route path="/login" element={isAuthenticated ? <AuthedHome /> : <LoginPage />} />
+         <Route path="/login-next" element={isAuthenticated ? <AuthedHome /> : <Suspense fallback={<LoadingScreen />}><LoginPageNext /></Suspense>} />
+-        {/* Thai edition: no self sign-up, accounts come from the administrator. */}
+-        <Route path="/register" element={isAuthenticated ? <AuthedHome /> : SHOW_UPSTREAM_EXTRAS ? <RegisterPage /> : <Navigate to="/login" replace />} />
++        {/* Thai edition: no self sign-up, accounts come from the administrator. */}
++        <Route path="/register" element={isAuthenticated ? <AuthedHome /> : SHOW_UPSTREAM_EXTRAS ? <RegisterPage /> : <Navigate to="/login" replace />} />
+         <Route path="/auth/oidc/callback" element={<Suspense fallback={<LoadingScreen />}><OidcCallbackPage /></Suspense>} />
+-        <Route path="/forgot-password" element={isAuthenticated ? <AuthedHome /> : SHOW_UPSTREAM_EXTRAS ? <ForgotPasswordPage /> : <PasswordHelpPage />} />
++        <Route path="/forgot-password" element={isAuthenticated ? <AuthedHome /> : SHOW_UPSTREAM_EXTRAS ? <ForgotPasswordPage /> : <PasswordHelpPage />} />
+         {/* The password-reset email links here (backend users/service.py).
+             Rendered signed in or not: AuthedHome would forward to the
+             dashboard and drop the token, and signing out on arrival would let
+             any link end a session. The page drops the local session itself
+             once the reset succeeds. */}
+         <Route path="/auth/reset" element={<ResetPasswordPage />} />
+-        <Route path="/set-password" element={<SetPasswordRoute />} />
++        <Route path="/set-password" element={<SetPasswordRoute />} />
+ 
+         {/* Onboarding — full-screen, no layout */}
+         <Route path="/onboarding" element={
+@@ -1564,7 +1568,7 @@ export default function App() {
+         <Route path="/projects/:projectId/rfq-bidding" element={<P title="RFQ Bidding"><RFQBiddingPage /></P>} />
+         <Route path="/saved-views" element={<P title="Saved Views"><SavedViewsPage /></P>} />
+         <Route path="/projects/:projectId/saved-views" element={<P title="Saved Views"><SavedViewsPage /></P>} />
+-        <Route path="/about" element={<P title="About"><AboutPage /></P>} />
++        <Route path="/about" element={<P title="About">{SHOW_UPSTREAM_EXTRAS ? <AboutPage /> : <KgAboutPage />}</P>} />
+         <Route path="/how-it-works" element={<P title="How it works"><HowItWorksPage /></P>} />
+         {/* Cases (playbooks) - list at /cases, the stepper at /cases/:playbookId
+             (one component serves both so it stays a single lazy chunk).
+@@ -1629,7 +1633,9 @@ export default function App() {
+         {/* 18-Modules Wave — Field Operations */}
+         <Route path="/service" element={<P title="Service & Maintenance"><ServicePage /></P>} />
+         <Route path="/projects/:projectId/service" element={<P title="Service & Maintenance"><ServicePage /></P>} />
+-        <Route path="/equipment" element={<P title="Equipment & Fleet"><EquipmentPage /></P>} />
++        {/* K Garden: the machinery-and-equipment menu opens the company asset register; the fleet page stays below */}
++        <Route path="/equipment" element={<P title="ทรัพย์สินบริษัท"><KgAssetsPage /></P>} />
++        <Route path="/equipment/fleet" element={<P title="Equipment & Fleet"><EquipmentPage /></P>} />
+         {/* The fleet is a company register, not a project one: only a hire
+             (EquipmentRental) carries a project, the machine itself does not.
+             A route with :projectId in it promised a filter the data cannot
+diff --git a/frontend/src/app/layout/CustomBranding.tsx b/frontend/src/app/layout/CustomBranding.tsx
+index 8c3394d5f..44a0e18a6 100644
+--- a/frontend/src/app/layout/CustomBranding.tsx
++++ b/frontend/src/app/layout/CustomBranding.tsx
+@@ -123,7 +123,7 @@ export function CustomBranding({ iconified }: CustomBrandingProps) {
+         target="_blank"
+         rel="noopener noreferrer"
+         className="hover:opacity-80 transition-opacity"
+-        title="OpenConstructionERP"
++        title="KGF-Construction"
+       >
+         <Logo size="sm" />
+       </a>
+@@ -194,7 +194,7 @@ export function CustomBranding({ iconified }: CustomBrandingProps) {
+               target="_blank"
+               rel="noopener noreferrer"
+               className="flex items-center gap-1 hover:opacity-80 transition-opacity"
+-              title="OpenConstructionERP"
++              title="KGF-Construction"
+             >
+               {/* Compact wordmark — 13px text + smaller gap to fit
+                   the 248px sidebar minus the 32px edit button without
+diff --git a/frontend/src/app/layout/Header.tsx b/frontend/src/app/layout/Header.tsx
+index 6897803b0..83d7ae439 100644
+--- a/frontend/src/app/layout/Header.tsx
++++ b/frontend/src/app/layout/Header.tsx
+@@ -749,7 +749,7 @@ export function BugReportMenu() {
+     setOpen(false);
+     setDescription('');
+     const { body, title } = buildBugReportUrl(trimmedDescription);
+-    const subject = `OpenConstructionERP Issue - ${title}`;
++    const subject = `KGF-Construction Issue - ${title}`;
+     // mailto bodies are also length-limited (~2000 chars in Chrome),
+     // so we trim aggressively. The downloaded log JSON is the long form.
+     const safeBody = body.length > 1500 ? `${body.slice(0, 1500)}\n\n_[truncated - attach the JSON log if needed]_` : body;
+diff --git a/frontend/src/app/locales/en.ts b/frontend/src/app/locales/en.ts
+index 169d154b9..036a65325 100644
+--- a/frontend/src/app/locales/en.ts
++++ b/frontend/src/app/locales/en.ts
+@@ -3534,7 +3534,7 @@ const resource = {
+     "ai.status_prefix": "Status: ",
+     "ai.submit_ready": "Ready to submit",
+     "ai.sum_quantities": "Sum quantities",
+-    "app.name": "OpenConstructionERP",
++    "app.name": "KGF-Construction",
+     "app.tagline": "Professional construction estimation workspace",
+     "assemblies.assemblies_found": "assemblies",
+     "assemblies.description": "Reusable cost recipes for common construction elements",
+@@ -3570,7 +3570,7 @@ const resource = {
+     "auth.password_strength_weak": "Weak",
+     "auth.passwords_mismatch": "Passwords do not match",
+     "auth.profile": "Profile",
+-    "auth.register_subtitle": "Get started with OpenConstructionERP",
++    "auth.register_subtitle": "Get started with KGF-Construction",
+     "auth.register_title": "Create account",
+     "auth.remember_me": "Remember me for 30 days",
+     "auth.reset_error": "Unable to process reset request. Please try again.",
+@@ -5880,7 +5880,7 @@ const resource = {
+     "dashboard.validation_rules": "Validation rules",
+     "dashboard.value_by_project": "Value by Project",
+     "dashboard.vector_db": "Vector DB",
+-    "dashboard.welcome": "Welcome to OpenConstructionERP",
++    "dashboard.welcome": "Welcome to KGF-Construction",
+     // ── Dashboard widget registry - wave 2 (2026-05-23) ────────────────
+     "dashboard.layout.w_boq_summary": "BOQ Summary",
+     "dashboard.layout.w_boq_summary_desc": "BOQ count, total value, completeness across projects",
+@@ -7488,7 +7488,7 @@ const resource = {
+     "files.email.paste_into_email": "Sample email body",
+     "files.email.open_mail_client": "Open email client",
+     "files.email.sample_subject": "File: {{name}}",
+-    "files.email.sample_body": "Hi,\n\nHere is the file you asked about, {{name}} ({{size}}).\nDownload link (expires {{expires}}):\n{{url}}\n\n- sent from OpenConstructionERP",
++    "files.email.sample_body": "Hi,\n\nHere is the file you asked about, {{name}} ({{size}}).\nDownload link (expires {{expires}}):\n{{url}}\n\n- sent from KGF-Construction",
+     "files.actions.share": "Share",
+     "files.share.title": "Password-protected share link",
+     "files.share.password_label": "Password (optional)",
+@@ -8262,7 +8262,7 @@ const resource = {
+     "onboarding.testing": "Testing...",
+     "onboarding.welcome_hint": "Free and open source. No credit card required.",
+     "onboarding.welcome_subtitle": "The professional construction estimation workspace.\nSet up your environment in a few simple steps.",
+-    "onboarding.welcome_title": "Welcome to OpenConstructionERP",
++    "onboarding.welcome_title": "Welcome to KGF-Construction",
+     "onboarding.step_company": "Company",
+     "onboarding.step_modules": "Modules",
+     "onboarding.step_mode": "Mode",
+@@ -9900,7 +9900,7 @@ const resource = {
+     "portal.intro_link_progress_claims": "Progress claims (Contracts)",
+     "payportal.title": "Payment Applications",
+     "payportal.subtitle": "Submit and track your payment applications.",
+-    "payportal.back_to_app": "Back to OpenConstructionERP",
++    "payportal.back_to_app": "Back to KGF-Construction",
+     "payportal.signin_title": "Sign in to the subcontractor portal",
+     "payportal.signin_prompt": "Open the secure link from your invitation email to continue.",
+     "payportal.signing_in": "Signing you in…",
+@@ -11194,7 +11194,7 @@ const resource = {
+     "safety.title": "Safety",
+     "safety.treatment": "Treatment",
+     "safety.type": "Type",
+-    "settings.about_link": "About OpenConstructionERP",
++    "settings.about_link": "About this system (license and source code)",
+     "settings.currency": "Currency",
+     "settings.date_format": "Date Format",
+     "settings.date_format_auto": "Automatic",
+@@ -11573,7 +11573,7 @@ const resource = {
+     "dashboard.welcome_star_desc": "Help others discover the project, takes 2 seconds",
+     "dashboard.welcome_start": "Get Started",
+     "dashboard.welcome_sub": "Free & open-source construction cost estimation",
+-    "dashboard.welcome_title": "Welcome to OpenConstructionERP",
++    "dashboard.welcome_title": "Welcome to KGF-Construction",
+     "dashboard.with_budget": "With Budget",
+     "analytics.action_create_project": "Create a Project",
+     "analytics.action_import_costs": "Import Cost Database",
+@@ -13375,8 +13375,8 @@ const resource = {
+     "match_elements.subtractive_badge": "void",
+     "match_elements.embedder_loading": "Checking language model…",
+     "match_elements.embedder_required_title": "Free language model required",
+-    "match_elements.embedder_required_body": "OpenConstructionERP uses BGE-M3, a free, open-source multilingual encoder by BAAI. It runs entirely on your machine. No API key. No cloud calls. Install once with one command:",
+-    "match_elements.embedder_required_frozen": "OpenConstructionERP uses BGE-M3, a free, open-source multilingual encoder by BAAI that runs entirely on your machine. This desktop build ships a fixed set of packages, so the model cannot be added here. Use the server install, or a desktop build that already includes it.",
++    "match_elements.embedder_required_body": "KGF-Construction uses BGE-M3, a free, open-source multilingual encoder by BAAI. It runs entirely on your machine. No API key. No cloud calls. Install once with one command:",
++    "match_elements.embedder_required_frozen": "KGF-Construction uses BGE-M3, a free, open-source multilingual encoder by BAAI that runs entirely on your machine. This desktop build ships a fixed set of packages, so the model cannot be added here. Use the server install, or a desktop build that already includes it.",
+     "match_elements.embedder_loaded_title": "Language model ready",
+     "match_elements.embedder_loaded_caption": "{{model}} · {{precision}} · ~{{size}} MB · {{license}} · {{n}}+ languages",
+     "match_elements.embedder_runtime_caption": "Runtime: {{runtime}} · model_loaded={{loaded}}",
+@@ -15924,8 +15924,8 @@ const resource = {
+     "dwg_takeoff.offline_ready_tooltip_local": "This tool works fully offline, conversions run on your machine.",
+     "dwg_takeoff.opening_document": "Opening document…",
+     "dwg_takeoff.opening_document_hint": "Preparing this drawing for takeoff. This can take a few minutes for large DWG files.",
+-    "dwg_takeoff.offline_ready_tooltip_server": "Conversions run on your OpenConstructionERP server and are never sent to third parties.",
+-    "dwg_takeoff.processed_on_your_server": "Processed on your OpenConstructionERP server · never sent to third parties",
++    "dwg_takeoff.offline_ready_tooltip_server": "Conversions run on your KGF-Construction server and are never sent to third parties.",
++    "dwg_takeoff.processed_on_your_server": "Processed on your KGF-Construction server · never sent to third parties",
+     "dwg_takeoff.redo_aria": "Redo",
+     "dwg_takeoff.snap_menu": "Snap modes",
+     "dwg_takeoff.undo_aria": "Undo",
+@@ -24170,7 +24170,7 @@ const resource = {
+     "bim_federations.mod_clash": "Clash detection",
+     "bim_federations.mod_quantities": "Quantity takeoff",
+     "bim_federations.mod_match": "Match elements",
+-    "bim.install_prompt_body": "To process “{{fileName}}” ({{fileSize}}), OpenConstructionERP needs the {{converterName}} ({{converterSize}} MB one-time download).",
++    "bim.install_prompt_body": "To process “{{fileName}}” ({{fileSize}}), KGF-Construction needs the {{converterName}} ({{converterSize}} MB one-time download).",
+     "bim.mesh_import.geometry_only_note": "Geometry-only import: the quantities below are measured from the mesh shape. Mesh files carry no BIM properties, materials or classifications - for those, import an IFC or RVT model instead.",
+     "bim.group_saved_msg": "\"{{name}}\" - {{count}} elements",
+     "bim.smartview.saved_msg": "\"{{name}}\" - {{count}} elements",
+@@ -27010,7 +27010,7 @@ const resource = {
+     "dwg_takeoff.conv_install_hint": "Downloads ~150 MB to ~/.openestimator/converters/ - Windows only. Takes 30-90 seconds.",
+     "dwg_takeoff.conv_missing_title": "DWG converter not installed",
+     "dwg_takeoff.conv_error_title": "Conversion failed",
+-    "dwg_takeoff.conv_missing_message": "OpenConstructionERP needs the DDC DwgExporter to read DWG files. Install it once - works for every DWG you upload after.",
++    "dwg_takeoff.conv_missing_message": "KGF-Construction needs the DDC DwgExporter to read DWG files. Install it once - works for every DWG you upload after.",
+     "dwg_takeoff.conv_error_default": "The server could not parse this file. Try re-saving as a newer DWG/DXF version or upload a different file.",
+     "dwg_takeoff.conv_retry_after_install": "Re-upload after install",
+     "dwg_takeoff.conv_retry": "Retry - upload again",
+@@ -30277,7 +30277,7 @@ const resource = {
+     "homeportal.signin_failed": "Sign-in failed",
+     "homeportal.signin_title": "Sign in to your portal",
+     "homeportal.signin_prompt": "Open the secure link from your invitation email to continue.",
+-    "homeportal.back_to_app": "Back to OpenConstructionERP",
++    "homeportal.back_to_app": "Back to KGF-Construction",
+     "homeportal.tab_progress": "Progress Reports",
+     "homeportal.tab_change_orders": "Change Orders",
+     "homeportal.tab_invoices": "Invoices",
+@@ -31103,7 +31103,7 @@ const resource = {
+     "propdev.dashboards.error_title": "Could not load this view",
+     "common.access_denied_desc": "You don't have access to this data - contact your project admin.",
+     "property_dev.doc_templates.title": "Document templates",
+-    "property_dev.doc_templates.intro": "Document templates power the PDF documents OpenConstructionERP generates for buyer journeys, reservation receipts, SPA contracts, handover protocols, warranty certificates. Pick a built-in template, preview it for your country or regulator, or upload your own .docx / .html / .pdf template.",
++    "property_dev.doc_templates.intro": "Document templates power the PDF documents KGF-Construction generates for buyer journeys, reservation receipts, SPA contracts, handover protocols, warranty certificates. Pick a built-in template, preview it for your country or regulator, or upload your own .docx / .html / .pdf template.",
+     "property_dev.doc_templates.variables_btn": "Template variables",
+     "property_dev.doc_templates.locales_supported": "Locales:",
+     "property_dev.doc_templates.add_locale_hint": "Upload a tenant-owned JSON to override or add a new translation.",
+@@ -32313,7 +32313,7 @@ const resource = {
+     "reports.html_col_risk": "Risk",
+     "reports.html_col_severity": "Severity",
+     "reports.html_col_score": "Score",
+-    "reports.html_footer": "Report generated by OpenConstructionERP on {{date}}",
++    "reports.html_footer": "Report generated by KGF-Construction on {{date}}",
+     "reports.custom_report": "Custom Report",
+     "reports.custom_report_desc": "Build a combined report with the sections you choose.",
+     "reports.hide_builder": "Hide Builder",
+@@ -33971,7 +33971,7 @@ const resource = {
+     "settings.danger_zone_title": "Danger Zone",
+     "settings.danger_zone_subtitle": "Irreversible or sensitive account actions",
+     "settings.sign_out_title": "Sign out of all sessions",
+-    "settings.sign_out_desc": "You will need to enter your credentials to access OpenConstructionERP again.",
++    "settings.sign_out_desc": "You will need to enter your credentials to access KGF-Construction again.",
+     "settings.delete_account_row_title": "Delete account",
+     "settings.delete_account_row_desc": "Permanently erase your personal data. Your projects and history stay in the workspace but are no longer tied to your name.",
+     "integrations.desc": "Connect Teams, Slack, Telegram, Discord, Webhooks",
+diff --git a/frontend/src/app/locales/th.ts b/frontend/src/app/locales/th.ts
+index 80d70726f..9ca9d6f8e 100644
+--- a/frontend/src/app/locales/th.ts
++++ b/frontend/src/app/locales/th.ts
+@@ -8636,7 +8636,7 @@ const resource = {
+     "reporting.no_finance_title": "ยังไม่มีข้อมูลการเงิน",
+     "reporting.no_finance_desc": "เพิ่มงบประมาณและบันทึกใบแจ้งหนี้เพื่อดูสถานะต้นทุนของโครงการที่นี่",
+     "reporting.open_finance": "เปิดโมดูลการเงิน",
+-    "payportal.back_to_app": "กลับไปยัง OpenConstructionERP",
++    "payportal.back_to_app": "กลับไปยัง KGF-Construction",
+     "payportal.signin_title": "เข้าสู่ระบบพอร์ทัลผู้รับเหมาช่วง",
+     "payportal.signin_prompt": "เปิดลิงก์ที่ปลอดภัยจากอีเมลเชิญของคุณเพื่อดำเนินการต่อ",
+     "payportal.signing_in": "กำลังเข้าสู่ระบบ...",
+@@ -8909,7 +8909,7 @@ const resource = {
+     "ai.advisor_q2": "เปรียบเทียบราคาคอนกรีตตามภูมิภาค",
+     "ai.advisor_q3": "แนะนำทางเลือกที่ถูกกว่าสำหรับเหล็ก",
+     "ai.advisor_q4": "อัตราค่าแรงทั่วไปสำหรับช่างไฟฟ้าเป็นเท่าใด?",
+-    "app.name": "OpenConstructionERP",
++    "app.name": "KGF-Construction",
+     "app.tagline": "พื้นที่ทำงานประมาณราคาก่อสร้างระดับมืออาชีพ",
+     "assemblies.assemblies_found": "ชุดงาน",
+     "assemblies.description": "สูตรต้นทุนที่ใช้ซ้ำได้สำหรับองค์ประกอบการก่อสร้างทั่วไป",
+@@ -8944,7 +8944,7 @@ const resource = {
+     "auth.password_strength_weak": "อ่อน",
+     "auth.passwords_mismatch": "รหัสผ่านไม่ตรงกัน",
+     "auth.profile": "โปรไฟล์",
+-    "auth.register_subtitle": "เริ่มต้นกับ OpenConstructionERP",
++    "auth.register_subtitle": "เริ่มต้นกับ KGF-Construction",
+     "auth.register_title": "สร้างบัญชี",
+     "auth.remember_me": "จดจำฉัน 30 วัน",
+     "auth.reset_error": "ไม่สามารถดำเนินการคำขอรีเซ็ตได้ กรุณาลองอีกครั้ง",
+@@ -9883,7 +9883,7 @@ const resource = {
+     "dashboard.validation_rules": "กฎการตรวจสอบ",
+     "dashboard.value_by_project": "มูลค่าตามโครงการ",
+     "dashboard.vector_db": "ฐานข้อมูลเวกเตอร์",
+-    "dashboard.welcome": "ยินดีต้อนรับสู่ OpenConstructionERP",
++    "dashboard.welcome": "ยินดีต้อนรับสู่ KGF-Construction",
+     "demo.import_demo": "นำเข้าเดโม",
+     "demo.install": "ติดตั้ง",
+     "demo.install_error": "ไม่สามารถติดตั้งโครงการเดโมได้ กรุณาลองอีกครั้ง",
+@@ -10132,7 +10132,7 @@ const resource = {
+     "files.email.paste_into_email": "ตัวอย่างเนื้อหาอีเมล",
+     "files.email.open_mail_client": "เปิดโปรแกรมอีเมล",
+     "files.email.sample_subject": "ไฟล์: {{name}}",
+-    "files.email.sample_body": "สวัสดี,\n\nนี่คือไฟล์ที่คุณขอ {{name}} ({{size}})\nลิงก์ดาวน์โหลด (หมดอายุ {{expires}}):\n{{url}}\n\n- ส่งจาก OpenConstructionERP",
++    "files.email.sample_body": "สวัสดี,\n\nนี่คือไฟล์ที่คุณขอ {{name}} ({{size}})\nลิงก์ดาวน์โหลด (หมดอายุ {{expires}}):\n{{url}}\n\n- ส่งจาก KGF-Construction",
+     "files.title_all": "ไฟล์ทั้งหมด",
+     "files.empty_category": "ยังไม่มี {{category}}",
+     "files.cta.add_first": "เพิ่ม {{category}} แรกของคุณ",
+@@ -11000,7 +11000,7 @@ const resource = {
+     "onboarding.testing": "กำลังทดสอบ...",
+     "onboarding.welcome_hint": "ฟรีและโอเพนซอร์ส ไม่ต้องใช้บัตรเครดิต",
+     "onboarding.welcome_subtitle": "พื้นที่ทำงานสำหรับการประมาณการก่อสร้างระดับมืออาชีพ\nตั้งค่าสภาพแวดล้อมของคุณในไม่กี่ขั้นตอนง่ายๆ",
+-    "onboarding.welcome_title": "ยินดีต้อนรับสู่ OpenConstructionERP",
++    "onboarding.welcome_title": "ยินดีต้อนรับสู่ KGF-Construction",
+     "onboarding.step_company": "บริษัท",
+     "onboarding.step_modules": "โมดูล",
+     "onboarding.step_mode": "โหมด",
+@@ -12866,7 +12866,7 @@ const resource = {
+     "safety.title": "ความปลอดภัย",
+     "safety.treatment": "การจัดการ",
+     "safety.type": "ประเภท",
+-    "settings.about_link": "เกี่ยวกับ OpenConstructionERP",
++    "settings.about_link": "เกี่ยวกับระบบ (ลิขสิทธิ์และซอร์สโค้ด)",
+     "settings.currency": "สกุลเงิน",
+     "settings.date_format": "รูปแบบวันที่",
+     "settings.date_format_auto": "อัตโนมัติ",
+@@ -13202,7 +13202,7 @@ const resource = {
+     "dashboard.welcome_star_desc": "ช่วยให้คนอื่นค้นพบโครงการ ใช้เวลาแค่ 2 วินาที",
+     "dashboard.welcome_start": "เริ่มต้น",
+     "dashboard.welcome_sub": "การประมาณราคาก่อสร้างฟรีและโอเพนซอร์ส",
+-    "dashboard.welcome_title": "ยินดีต้อนรับสู่ OpenConstructionERP",
++    "dashboard.welcome_title": "ยินดีต้อนรับสู่ KGF-Construction",
+     "dashboard.with_budget": "มีงบประมาณ",
+     "analytics.action_create_project": "สร้างโครงการ",
+     "analytics.action_import_costs": "นำเข้าฐานข้อมูลต้นทุน",
+@@ -15004,7 +15004,7 @@ const resource = {
+     "files.permissions.error_revoke": "ไม่สามารถเพิกถอนสิทธิ์เข้าถึงได้",
+     "files.permissions.error_duplicate": "สมาชิกรายนี้มีสิทธิ์เข้าถึงในระดับนี้อยู่แล้ว",
+     "share.page.title": "ไฟล์ที่แชร์",
+-    "share.page.subtitle": "มีคนแชร์ไฟล์ให้คุณผ่าน OpenConstructionERP",
++    "share.page.subtitle": "มีคนแชร์ไฟล์ให้คุณผ่าน KGF-Construction",
+     "share.page.filename_label": "ไฟล์",
+     "share.page.password_prompt": "ใส่รหัสผ่านเพื่อดาวน์โหลด",
+     "share.page.password_placeholder": "รหัสผ่าน",
+@@ -15439,8 +15439,8 @@ const resource = {
+     "match_elements.step_4_help": "เขียนลง BOQ",
+     "match_elements.embedder_loading": "กำลังตรวจสอบโมเดลภาษา…",
+     "match_elements.embedder_required_title": "ต้องการโมเดลภาษาฟรี",
+-    "match_elements.embedder_required_body": "OpenConstructionERP ใช้ BGE-M3 ซึ่งเป็น encoder หลายภาษาฟรีและโอเพ่นซอร์สโดย BAAI ทำงานบนเครื่องของคุณทั้งหมด ไม่ต้องใช้ API key ไม่มีการเรียกใช้คลาวด์ ติดตั้งครั้งเดียวด้วยคำสั่งเดียว:",
+-    "match_elements.embedder_required_frozen": "OpenConstructionERP ใช้ BGE-M3 ซึ่งเป็น encoder หลายภาษาฟรีและโอเพ่นซอร์สโดย BAAI ที่ทำงานบนเครื่องของคุณทั้งหมด บิลด์เดสก์ท็อปนี้มาพร้อมชุดแพ็กเกจที่กำหนดตายตัว จึงไม่สามารถเพิ่มโมเดลได้ที่นี่ โปรดใช้การติดตั้งแบบเซิร์ฟเวอร์ หรือบิลด์เดสก์ท็อปที่มีโมเดลนี้รวมอยู่แล้ว",
++    "match_elements.embedder_required_body": "KGF-Construction ใช้ BGE-M3 ซึ่งเป็น encoder หลายภาษาฟรีและโอเพ่นซอร์สโดย BAAI ทำงานบนเครื่องของคุณทั้งหมด ไม่ต้องใช้ API key ไม่มีการเรียกใช้คลาวด์ ติดตั้งครั้งเดียวด้วยคำสั่งเดียว:",
++    "match_elements.embedder_required_frozen": "KGF-Construction ใช้ BGE-M3 ซึ่งเป็น encoder หลายภาษาฟรีและโอเพ่นซอร์สโดย BAAI ที่ทำงานบนเครื่องของคุณทั้งหมด บิลด์เดสก์ท็อปนี้มาพร้อมชุดแพ็กเกจที่กำหนดตายตัว จึงไม่สามารถเพิ่มโมเดลได้ที่นี่ โปรดใช้การติดตั้งแบบเซิร์ฟเวอร์ หรือบิลด์เดสก์ท็อปที่มีโมเดลนี้รวมอยู่แล้ว",
+     "match_elements.embedder_loaded_title": "โมเดลภาษาพร้อมใช้งาน",
+     "match_elements.embedder_loaded_caption": "{{model}} · {{precision}} · ~{{size}} MB · {{license}} · {{n}}+ ภาษา",
+     "match_elements.embedder_runtime_caption": "รันไทม์: {{runtime}} · model_loaded={{loaded}}",
+@@ -18822,8 +18822,8 @@ const resource = {
+     "dwg_takeoff.linked_unit_kept_note": "คงหน่วย {{kept}} ไว้ (วัดได้ {{measured}})",
+     "dwg_takeoff.linked_unit_mismatch": "เชื่อมโยง · คงหน่วยไว้",
+     "dwg_takeoff.offline_ready_tooltip_local": "เครื่องมือนี้ทำงานออฟไลน์ได้เต็มรูปแบบ การแปลงไฟล์ทำงานบนเครื่องของคุณ",
+-    "dwg_takeoff.offline_ready_tooltip_server": "การแปลงไฟล์ทำงานบนเซิร์ฟเวอร์ OpenConstructionERP ของคุณ และไม่เคยส่งให้บุคคลที่สาม",
+-    "dwg_takeoff.processed_on_your_server": "ประมวลผลบนเซิร์ฟเวอร์ OpenConstructionERP ของคุณ · ไม่เคยส่งให้บุคคลที่สาม",
++    "dwg_takeoff.offline_ready_tooltip_server": "การแปลงไฟล์ทำงานบนเซิร์ฟเวอร์ KGF-Construction ของคุณ และไม่เคยส่งให้บุคคลที่สาม",
++    "dwg_takeoff.processed_on_your_server": "ประมวลผลบนเซิร์ฟเวอร์ KGF-Construction ของคุณ · ไม่เคยส่งให้บุคคลที่สาม",
+     "dwg_takeoff.redo_aria": "ทำซ้ำ",
+     "dwg_takeoff.snap_menu": "โหมดสแนป",
+     "dwg_takeoff.undo_aria": "เลิกทำ",
+@@ -24973,7 +24973,7 @@ const resource = {
+     "bim.hide": "ซ่อน",
+     "bim.hide_boxes": "ซ่อนกล่องตัวแทน (B)",
+     "bim.hide_grid": "ซ่อนตาราง (G)",
+-    "bim.install_prompt_body": "เพื่อประมวลผล \"{{fileName}}\" ({{fileSize}}) OpenConstructionERP ต้องการ {{converterName}} ({{converterSize}} MB ดาวน์โหลดครั้งเดียว)",
++    "bim.install_prompt_body": "เพื่อประมวลผล \"{{fileName}}\" ({{fileSize}}) KGF-Construction ต้องการ {{converterName}} ({{converterSize}} MB ดาวน์โหลดครั้งเดียว)",
+     "bim.keyboard_shortcuts": "ทางลัดแป้นพิมพ์",
+     "bim.legend_boq_coverage": "ความครอบคลุม BOQ",
+     "bim.legend_doc_coverage": "ความครอบคลุมเอกสาร",
+@@ -28845,7 +28845,7 @@ const resource = {
+     "dwg_takeoff.conv_install_ok_message": "อัปโหลดรูปวาดของคุณตอนนี้",
+     "dwg_takeoff.conv_install_ok_title": "ติดตั้ง DWG converter แล้ว",
+     "dwg_takeoff.conv_install_unsupported": "การติดตั้งอัตโนมัติใช้ได้เฉพาะใน Windows เท่านั้น ใน Linux ให้ติดตั้ง DDC DwgExporter ด้วยตนเอง",
+-    "dwg_takeoff.conv_missing_message": "OpenConstructionERP ต้องการ DDC DwgExporter เพื่ออ่านไฟล์ DWG ติดตั้งครั้งเดียว - ใช้งานได้สำหรับ DWG ทุกตัวที่คุณอัปโหลดในภายหลัง",
++    "dwg_takeoff.conv_missing_message": "KGF-Construction ต้องการ DDC DwgExporter เพื่ออ่านไฟล์ DWG ติดตั้งครั้งเดียว - ใช้งานได้สำหรับ DWG ทุกตัวที่คุณอัปโหลดในภายหลัง",
+     "dwg_takeoff.conv_missing_title": "ไม่ได้ติดตั้ง DWG converter",
+     "dwg_takeoff.conv_note": "คุณสามารถนำทางไปยังหน้าอื่นได้อย่างปลอดภัย - การแปลงทำงานบนเซิร์ฟเวอร์ รูปวาดจะพร้อมที่นี่เมื่อคุณกลับมา",
+     "dwg_takeoff.conv_open_settings": "เปิดการตั้งค่า Converters →",
+@@ -30414,7 +30414,7 @@ const resource = {
+     "header.email_issues": "ส่งอีเมลให้ทีม",
+     "header.subscribe.button_aria": "รับหมายเหตุเวอร์ชั่นผ่านอีเมล - เปิดแบบฟอร์มจดหมายข่าวใน openconstructionerp.com",
+     "header.subscribe.button_title": "รับหมายเหตุเวอร์ชั่นผ่านอีเมล (เปิด openconstructionerp.com)",
+-    "homeportal.back_to_app": "กลับไปที่ OpenConstructionERP",
++    "homeportal.back_to_app": "กลับไปที่ KGF-Construction",
+     "homeportal.co_amount": "จำนวนเงินที่อนุมัติ",
+     "homeportal.co_approved_at": "อนุมัติแล้ว",
+     "homeportal.co_days": "{{count}} วัน",
+@@ -33378,7 +33378,7 @@ const resource = {
+     "property_dev.doc_templates.empty": "ยังไม่มีแม่แบบ",
+     "property_dev.doc_templates.empty_desc": "แม่แบบสำเร็จรูปมาพร้อมกับแพลตฟอร์ม อัปโหลดแม่แบบกำหนดเองแรกของคุณโดยใช้แบบฟอร์มข้างต้น",
+     "property_dev.doc_templates.entity": "หน่วยงาน",
+-    "property_dev.doc_templates.intro": "แม่แบบเอกสารเป็นแรงขับดันเอกสาร PDF ที่ OpenConstructionERP สร้างสำหรับการเดินทางของผู้ซื้อ ใบเสร็จการจอง สัญญา SPA โปรโตคอลการส่งมอบ ใบรับรองประกัน เลือกแม่แบบสำเร็จรูป ดูตัวอย่างสำหรับประเทศหรือผู้ควบคุมของคุณ หรืออัปโหลดแม่แบบ .docx / .html / .pdf ของคุณเอง",
++    "property_dev.doc_templates.intro": "แม่แบบเอกสารเป็นแรงขับดันเอกสาร PDF ที่ KGF-Construction สร้างสำหรับการเดินทางของผู้ซื้อ ใบเสร็จการจอง สัญญา SPA โปรโตคอลการส่งมอบ ใบรับรองประกัน เลือกแม่แบบสำเร็จรูป ดูตัวอย่างสำหรับประเทศหรือผู้ควบคุมของคุณ หรืออัปโหลดแม่แบบ .docx / .html / .pdf ของคุณเอง",
+     "property_dev.doc_templates.load_error": "ไม่สามารถโหลดแม่แบบ",
+     "property_dev.doc_templates.locale": "สถานที่ตั้ง",
+     "property_dev.doc_templates.locale_code_label": "รหัสท้องถิ่น (เช่น de, ja, pt-BR)",
+@@ -34116,7 +34116,7 @@ const resource = {
+     "reports.html_evm_hint": "SPI > 1.0 = นำหน้าตารางเวลา CPI > 1.0 = ภายใต้งบประมาณ EAC = ประมาณการที่เสร็จสิ้น",
+     "reports.html_evm_performance": "ประสิทธิภาพมูลค่าที่ได้รับ",
+     "reports.html_evm_title": "การจัดการมูลค่าที่ได้รับ (EVM)",
+-    "reports.html_footer": "รายงานสร้างโดย OpenConstructionERP เมื่อ {{date}}",
++    "reports.html_footer": "รายงานสร้างโดย KGF-Construction เมื่อ {{date}}",
+     "reports.html_forecast_eac": "พยากรณ์ (EAC)",
+     "reports.html_generated": "สร้างขึ้น",
+     "reports.html_grand_total": "รวมทั้งสิ้น",
+@@ -35113,7 +35113,7 @@ const resource = {
+     "guide.integrations.test.title": "ทดสอบก่อนใช้งานจริง",
+     "guide.integrations.test.body": "ใช้ การเชื่อมต่อทดสอบ เพื่อส่งข้อความตัวอย่างและยืนยันว่าช่องทางเชื่อมต่อถูกต้องก่อนบันทึก การผสานรวมที่เชื่อมต่อแล้วยังมีปุ่มทดสอบและตัวบอกสถานะใช้งานหรือไม่ใช้งาน และยกเลิกการเชื่อมต่อได้ทุกเมื่อ",
+     "guide.integrations.automation.title": "ระบบอัตโนมัติและ webhook",
+-    "guide.integrations.automation.body": "webhook ที่ลงลายเซ็นส่งเหตุการณ์ไปยัง URL ใดก็ได้เป็น HTTP POST พร้อมการลงลายเซ็น HMAC ซึ่งเลือกใช้ได้ ชี้ n8n, Zapier หรือ Make มาที่ปลายทางนั้น เพื่อเชื่อม OpenConstructionERP เข้ากับแอปอื่นอีกนับพันผ่านโหนดทริกเกอร์เดียว",
++    "guide.integrations.automation.body": "webhook ที่ลงลายเซ็นส่งเหตุการณ์ไปยัง URL ใดก็ได้เป็น HTTP POST พร้อมการลงลายเซ็น HMAC ซึ่งเลือกใช้ได้ ชี้ n8n, Zapier หรือ Make มาที่ปลายทางนั้น เพื่อเชื่อม KGF-Construction เข้ากับแอปอื่นอีกนับพันผ่านโหนดทริกเกอร์เดียว",
+     "guide.integrations.data.title": "ฟีดปฏิทินและ REST API",
+     "guide.integrations.data.body": "คัดลอก URL ฟีด iCal เพื่อสมัครรับวันครบกำหนดของโครงการใน Google Calendar หรือ Outlook สำหรับส่วนอื่นทั้งหมด ให้เชื่อมต่อเครื่องมือ BI เช่น Power BI หรือ Tableau หรือสร้างการผสานรวมของคุณเองผ่าน REST API ฉบับเต็มที่มีเอกสารอยู่ที่ /api/docs",
+     "guide.integrations.cta": "เชื่อมต่อเครื่องมือแรกของคุณ",
+@@ -36780,7 +36780,7 @@ const resource = {
+     "settings.password_min_hint": "อย่างน้อย 6 ตัว และมีตัวเลข",
+     "settings.passwords_mismatch": "รหัสผ่านไม่ตรงกัน",
+     "settings.role_label": "บทบาท",
+-    "settings.sign_out_desc": "คุณจะต้องป้อนข้อมูลประจำตัวของคุณเพื่อเข้าถึง OpenConstructionERP อีกครั้ง",
++    "settings.sign_out_desc": "คุณจะต้องป้อนข้อมูลประจำตัวของคุณเพื่อเข้าถึง KGF-Construction อีกครั้ง",
+     "settings.sign_out_title": "ออกจากการเข้าสู่ระบบทั้งหมด",
+     "settings.team_active": "ใช้งานอยู่",
+     "settings.team_members": "สมาชิก",
+@@ -37969,7 +37969,7 @@ const resource = {
+     "validation.status_info": "ข้อมูล",
+     "validation_rules.cta_add_custom": "วิธีการเพิ่มกฎที่กำหนดเอง",
+     "validation_rules.cta_open_runs": "เปิดการทำงานการตรวจสอบ",
+-    "validation_rules.intro_1": "กฎการตรวจสอบทั้งหมดที่สร้างขึ้นไว้ใน OpenConstructionERP ใช้คัตตาล็อกนี้เพื่อดูว่าได้รับการตรวจสอบในการนำเข้า (BOQ โมเดล CAD ข้อมูลการประมูล ผลการหยิบเก็บ)",
++    "validation_rules.intro_1": "กฎการตรวจสอบทั้งหมดที่สร้างขึ้นไว้ใน KGF-Construction ใช้คัตตาล็อกนี้เพื่อดูว่าได้รับการตรวจสอบในการนำเข้า (BOQ โมเดล CAD ข้อมูลการประมูล ผลการหยิบเก็บ)",
+     "validation_rules.intro_2": "เรียกดูตามความรุนแรง (ข้อผิดพลาดทำให้เกิดการเตือน ข้อมูลเสนอแนะ) โดยมาตรฐาน (DIN 276 / GAEB / NRM / MasterFormat) หรือค้นหาตามชื่อ",
+     "validation_rules.intro_3": "การเลือกกฎต่อโครงการได้รับการกำหนดค่าระหว่างขั้นตอนการนำเข้า - เปิดโครงการ ไปที่แท็บการตรวจสอบ แล้วเลือกชุดกฎที่ใช้",
+     "validation_rules.title": "กฎการตรวจสอบ",
+diff --git a/frontend/src/app/thai/KgAboutPage.tsx b/frontend/src/app/thai/KgAboutPage.tsx
+new file mode 100644
+index 000000000..acef4dda6
+--- /dev/null
++++ b/frontend/src/app/thai/KgAboutPage.tsx
+@@ -0,0 +1,60 @@
++/**
++ * หน้า "เกี่ยวกับระบบ" ของฉบับ K Garden — แทนหน้า About ต้นฉบับ (ข่าว ชุมชน บริจาค) ในฉบับไทย
++ *
++ * ระบบนี้ดัดแปลงจาก OpenConstructionERP ซึ่งใช้สัญญาอนุญาต GNU AGPL-3.0 สัญญานี้กำหนดให้แจ้งที่มา
++ * และให้ผู้ใช้ขอซอร์สโค้ดฉบับที่ดัดแปลงได้ หน้านี้จึงต้องคงไว้ (อย่าลบข้อความลิขสิทธิ์ด้านล่าง)
++ */
++import { ExternalLink, FileText, Scale } from 'lucide-react';
++import { ThirdPartyLicenses } from '@/features/about/ThirdPartyLicenses';
++import { APP_VERSION } from '@/shared/lib/version';
++import { BRAND_LOGO_SRC, IT_REPORT_URL, PRODUCT_NAME } from './flags';
++
++const UPSTREAM_URL = 'https://github.com/datadrivenconstruction/OpenConstructionERP';
++const LICENSE_URL = 'https://www.gnu.org/licenses/agpl-3.0.html';
++
++export function KgAboutPage() {
++  return (
++    <div className="mx-auto max-w-3xl space-y-6 py-4">
++      <div className="flex items-center gap-5 rounded-2xl border border-border-light bg-surface-primary p-6">
++        <img src={BRAND_LOGO_SRC} alt="KGF" className="h-20 w-auto shrink-0" draggable={false} />
++        <div className="min-w-0">
++          <h1 className="text-2xl font-bold text-content-primary">{PRODUCT_NAME}</h1>
++          <p className="mt-1 text-sm text-content-secondary">
++            ระบบบริหารงานรับเหมาก่อสร้างของ K Garden &amp; Fence
++          </p>
++          <p className="mt-2 font-mono text-xs text-content-tertiary">เวอร์ชัน {APP_VERSION}-kgf</p>
++        </div>
++      </div>
++
++      <section className="rounded-2xl border border-border-light bg-surface-primary p-6 text-sm leading-relaxed text-content-secondary">
++        <h2 className="mb-3 flex items-center gap-2 text-base font-semibold text-content-primary">
++          <Scale size={18} className="text-amber-600" /> ลิขสิทธิ์และซอร์สโค้ด
++        </h2>
++        <p>
++          {PRODUCT_NAME} ดัดแปลงจาก <strong>OpenConstructionERP</strong> ของ DataDrivenConstruction
++          ซึ่งเผยแพร่ภายใต้สัญญาอนุญาต <strong>GNU Affero General Public License v3.0 (AGPL-3.0)</strong>
++          {' '}ส่วนที่ K Garden &amp; Fence เพิ่มหรือแก้ไขใช้สัญญาอนุญาตเดียวกัน
++        </p>
++        <p className="mt-3">
++          ผู้ใช้ระบบมีสิทธิ์ขอรับซอร์สโค้ดของฉบับที่ใช้งานอยู่นี้ได้โดยไม่เสียค่าใช้จ่าย — แจ้งขอได้ที่ฝ่าย IT
++        </p>
++        <div className="mt-4 flex flex-wrap gap-2">
++          <a href={IT_REPORT_URL} target="_blank" rel="noopener noreferrer"
++             className="inline-flex items-center gap-1.5 rounded-lg border border-border-light px-3 py-1.5 text-content-primary hover:bg-surface-secondary">
++            <FileText size={14} /> ขอซอร์สโค้ด (ฝ่าย IT)
++          </a>
++          <a href={LICENSE_URL} target="_blank" rel="noopener noreferrer"
++             className="inline-flex items-center gap-1.5 rounded-lg border border-border-light px-3 py-1.5 text-content-primary hover:bg-surface-secondary">
++            <ExternalLink size={14} /> สัญญาอนุญาต AGPL-3.0
++          </a>
++          <a href={UPSTREAM_URL} target="_blank" rel="noopener noreferrer"
++             className="inline-flex items-center gap-1.5 rounded-lg border border-border-light px-3 py-1.5 text-content-primary hover:bg-surface-secondary">
++            <ExternalLink size={14} /> ซอร์สโค้ดต้นฉบับ OpenConstructionERP
++          </a>
++        </div>
++      </section>
++
++      <ThirdPartyLicenses />
++    </div>
++  );
++}
+diff --git a/frontend/src/features/auth/LoginPage.tsx b/frontend/src/features/auth/LoginPage.tsx
+index f20f38a01..f0f58eccb 100644
+--- a/frontend/src/features/auth/LoginPage.tsx
++++ b/frontend/src/features/auth/LoginPage.tsx
+@@ -74,6 +74,40 @@ function ThemeSwitch() {
+   );
+ }
+ 
++type OidcConfig = {
++  enabled: boolean;
++  issuer_url: string;
++  authorization_endpoint?: string;
++  end_session_endpoint?: string;
++  client_id: string;
++  scopes: string;
++  prompt?: string;
++  kgarden?: boolean;
++};
++
++/** Send the browser to the OIDC provider. state and nonce tie the answer to this browser (OidcCallback). */
++function startOidcSignIn(cfg: OidcConfig, next = '/') {
++  const state = crypto.randomUUID();
++  // K Garden: the page the person was sent to (e.g. /approvals from the home page) survives the round trip.
++  sessionStorage.setItem('oe_oidc_next', next);
++  const nonce = crypto.randomUUID();
++  sessionStorage.setItem('oe_oidc_state', state);
++  sessionStorage.setItem('oe_oidc_nonce', nonce);
++  sessionStorage.setItem('oe_oidc_end_session', cfg.end_session_endpoint || '');
++  const params = new URLSearchParams({
++    client_id: cfg.client_id,
++    response_type: 'code',
++    scope: cfg.scopes,
++    redirect_uri: `${window.location.origin}/auth/oidc/callback`,
++    state,
++    nonce,
++  });
++  if (cfg.kgarden) params.set('ui_locales', 'th');
++  if (cfg.prompt) params.set('prompt', cfg.prompt);
++  const authorize = cfg.authorization_endpoint || `${cfg.issuer_url}/protocol/openid-connect/auth`;
++  window.location.href = `${authorize}?${params}`;
++}
++
+ export function LoginPage() {
+   const { t, i18n } = useTranslation();
+   const navigate = useNavigate();
+@@ -239,18 +273,19 @@ export function LoginPage() {
+   }, []);
+ 
+   // OIDC configuration (fetched once on mount)
+-  const [oidcConfig, setOidcConfig] = useState<{
+-    enabled: boolean;
+-    issuer_url: string;
+-    client_id: string;
+-    scopes: string;
+-  } | null>(null);
++  const [oidcConfig, setOidcConfig] = useState<OidcConfig | null>(null);
++  // K Garden: ?local=1 keeps the password form for break-glass accounts; otherwise the login page
++  // goes straight to the one K Garden sign-in.
++  const localLogin = new URLSearchParams(location.search).get('local') === '1';
+   useEffect(() => {
+     fetch('/api/v1/users/auth/oidc/config/')
+       .then((r) => r.json())
+-      .then((d) => setOidcConfig(d))
++      .then((d: OidcConfig) => {
++        setOidcConfig(d);
++        if (d?.enabled && d.kgarden && !localLogin) startOidcSignIn(d, nextPath);
++      })
+       .catch(() => setOidcConfig(null));
+-  }, []);
++  }, [localLogin, nextPath]);
+ 
+   const handleSubmit = async (e: FormEvent) => {
+     e.preventDefault();
+@@ -944,24 +979,11 @@ export function LoginPage() {
+                   size="lg"
+                   className="w-full"
+                   icon={<ShieldCheck size={16} />}
+-                  onClick={() => {
+-                    // state ties the provider's answer to this browser (checked in OidcCallback).
+-                    const state = crypto.randomUUID();
+-                    sessionStorage.setItem('oe_oidc_state', state);
+-                    const params = new URLSearchParams({
+-                      client_id: oidcConfig.client_id,
+-                      response_type: 'code',
+-                      scope: oidcConfig.scopes,
+-                      redirect_uri: `${window.location.origin}/auth/oidc/callback`,
+-                      state,
+-                    });
+-                    const authorize =
+-                      oidcConfig.authorization_endpoint ||
+-                      `${oidcConfig.issuer_url}/protocol/openid-connect/auth`;
+-                    window.location.href = `${authorize}?${params}`;
+-                  }}
++                  onClick={() => startOidcSignIn(oidcConfig, nextPath)}
+                 >
+-                  {t('auth.sso_login', { defaultValue: 'Sign in with SSO' })}
++                  {oidcConfig.kgarden
++                    ? t('auth.kgarden_login', { defaultValue: 'เข้าสู่ระบบด้วย K Garden' })
++                    : t('auth.sso_login', { defaultValue: 'Sign in with SSO' })}
+                 </Button>
+               </div>
+             )}
+diff --git a/frontend/src/features/auth/LoginPageNext.tsx b/frontend/src/features/auth/LoginPageNext.tsx
+index 59977ef59..8437f78b2 100644
+--- a/frontend/src/features/auth/LoginPageNext.tsx
++++ b/frontend/src/features/auth/LoginPageNext.tsx
+@@ -577,7 +577,7 @@ export function LoginPageNext() {
+             >
+               Artem Boiko
+             </a>{' '}
+-            · OpenConstructionERP
++            · KGF-Construction
+             · <a href="mailto:info@datadrivenconstruction.io" className="hover:text-content-secondary transition-colors">info@datadrivenconstruction.io</a>
+           </div>
+         </div>
+diff --git a/frontend/src/features/auth/OidcCallback.tsx b/frontend/src/features/auth/OidcCallback.tsx
+index b39062bf9..264e3ab5f 100644
+--- a/frontend/src/features/auth/OidcCallback.tsx
++++ b/frontend/src/features/auth/OidcCallback.tsx
+@@ -8,7 +8,8 @@
+ import { useEffect, useState } from 'react';
+ import { useNavigate, useSearchParams } from 'react-router-dom';
+ import { Loader2 } from 'lucide-react';
+-import { readRememberChoice, useAuthStore } from '@/stores/useAuthStore';
++import { OIDC_LOGOUT_KEY, readRememberChoice, useAuthStore } from '@/stores/useAuthStore';
++import { safeNextPath } from './nextPath';
+ 
+ export function OidcCallback() {
+   const [searchParams] = useSearchParams();
+@@ -38,11 +39,17 @@ export function OidcCallback() {
+       return;
+     }
+ 
++    const nonce = sessionStorage.getItem('oe_oidc_nonce') || '';
++    const endSession = sessionStorage.getItem('oe_oidc_end_session') || '';
++    sessionStorage.removeItem('oe_oidc_nonce');
++    sessionStorage.removeItem('oe_oidc_end_session');
++
+     fetch('/api/v1/users/auth/oidc/callback/', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({
+         code,
++        nonce,
+         redirect_uri: `${window.location.origin}/auth/oidc/callback`,
+       }),
+     })
+@@ -54,8 +61,15 @@ export function OidcCallback() {
+         return res.json();
+       })
+       .then((data) => {
++        // K Garden: signing out here also ends the K Garden (Keycloak) session (see useAuthStore.logout).
++        if (data.id_token && endSession) {
++          localStorage.setItem(OIDC_LOGOUT_KEY, JSON.stringify({ end: endSession, id_token: data.id_token }));
++        }
+         setTokens(data.access_token, data.refresh_token, readRememberChoice());
+-        navigate('/', { replace: true });
++        // back to the page the sign-in started from (validated: internal paths only)
++        const next = safeNextPath(`next=${encodeURIComponent(sessionStorage.getItem('oe_oidc_next') || '/')}`);
++        sessionStorage.removeItem('oe_oidc_next');
++        navigate(next, { replace: true });
+       })
+       .catch((err) => {
+         setError(err instanceof Error ? err.message : 'SSO login failed');
+diff --git a/frontend/src/features/bcf/issueReport.ts b/frontend/src/features/bcf/issueReport.ts
+index cd264f4c9..acc269ecd 100644
+--- a/frontend/src/features/bcf/issueReport.ts
++++ b/frontend/src/features/bcf/issueReport.ts
+@@ -138,7 +138,7 @@ export function buildIssueReportHtml(params: IssueReportParams): string {
+   <p class="meta">${escapeHtml(params.scopeLabel)} &middot; ${escapeHtml(params.generatedOn)}</p>
+   ${summaryTable(params.stats, l)}
+   ${issuesTable(params.rows, l)}
+-  <p class="brand">OpenConstructionERP</p>
++  <p class="brand">KGF-Construction</p>
+ </body>
+ </html>`;
+ }
+diff --git a/frontend/src/features/bim/InstallConverterPrompt.tsx b/frontend/src/features/bim/InstallConverterPrompt.tsx
+index 56b7cc89e..f9921fa31 100644
+--- a/frontend/src/features/bim/InstallConverterPrompt.tsx
++++ b/frontend/src/features/bim/InstallConverterPrompt.tsx
+@@ -189,7 +189,7 @@ export function InstallConverterPrompt({
+           <p className="text-sm text-content-secondary leading-relaxed">
+             {t('bim.install_prompt_body', {
+               defaultValue:
+-                'To process “{{fileName}}” ({{fileSize}}), OpenConstructionERP needs the {{converterName}} ({{converterSize}} MB one-time download).',
++                'To process “{{fileName}}” ({{fileSize}}), KGF-Construction needs the {{converterName}} ({{converterSize}} MB one-time download).',
+               fileName,
+               fileSize: sizeFormatted,
+               converterName,
+diff --git a/frontend/src/features/bim/printReport.ts b/frontend/src/features/bim/printReport.ts
+index 2614334bd..90910e255 100644
+--- a/frontend/src/features/bim/printReport.ts
++++ b/frontend/src/features/bim/printReport.ts
+@@ -117,7 +117,7 @@ export function buildReportHtml(params: BuildReportHtmlParams): string {
+   <h1>${escapeHtml(params.title)}</h1>
+   <p class="meta">${escapeHtml(params.scopeLabel)} &middot; ${escapeHtml(params.generatedOn)}</p>
+   ${body}
+-  <p class="brand">OpenConstructionERP</p>
++  <p class="brand">KGF-Construction</p>
+ </body>
+ </html>`;
+ }
+diff --git a/frontend/src/features/bim/reviewMinutes.ts b/frontend/src/features/bim/reviewMinutes.ts
+index 5d89f309a..4f8f685ac 100644
+--- a/frontend/src/features/bim/reviewMinutes.ts
++++ b/frontend/src/features/bim/reviewMinutes.ts
+@@ -198,7 +198,7 @@ export function buildReviewMinutesHtml(params: ReviewMinutesParams): string {
+   ${metaTable(params, l)}
+   ${decisionsTable(params, l)}
+   ${agendaTable(params, l)}
+-  <p class="brand">OpenConstructionERP</p>
++  <p class="brand">KGF-Construction</p>
+ </body>
+ </html>`;
+ }
+diff --git a/frontend/src/features/dwg-takeoff/DwgTakeoffPage.tsx b/frontend/src/features/dwg-takeoff/DwgTakeoffPage.tsx
+index 46b0a8447..f7c20cf63 100644
+--- a/frontend/src/features/dwg-takeoff/DwgTakeoffPage.tsx
++++ b/frontend/src/features/dwg-takeoff/DwgTakeoffPage.tsx
+@@ -546,7 +546,7 @@ function OfflineReadyBadge({
+       })
+     : t('dwg_takeoff.offline_ready_tooltip_server', {
+         defaultValue:
+-          'Conversions run on your OpenConstructionERP server and are never sent to third parties.',
++          'Conversions run on your KGF-Construction server and are never sent to third parties.',
+       });
+ 
+   return (
+@@ -3389,7 +3389,7 @@ export function DwgTakeoffPage() {
+                         <span className="text-xs text-emerald-300/90 font-medium">
+                           {offlineReadiness?.local_only
+                             ? t('common.local_processing', { defaultValue: '100% Local Processing · Your files never leave your computer' })
+-                            : t('dwg_takeoff.processed_on_your_server', { defaultValue: 'Processed on your OpenConstructionERP server · never sent to third parties' })}
++                            : t('dwg_takeoff.processed_on_your_server', { defaultValue: 'Processed on your KGF-Construction server · never sent to third parties' })}
+                         </span>
+                         <span className="text-[10px] text-emerald-500/30">|</span>
+                         <a
+@@ -6861,7 +6861,7 @@ function ConversionErrorCard({
+               {isMissingConverter
+                 ? t('dwg_takeoff.conv_missing_message', {
+                     defaultValue:
+-                      'OpenConstructionERP needs the DDC DwgExporter to read DWG files. Install it once - works for every DWG you upload after.',
++                      'KGF-Construction needs the DDC DwgExporter to read DWG files. Install it once - works for every DWG you upload after.',
+                   })
+                 : message ||
+                   t('dwg_takeoff.conv_error_default', {
+diff --git a/frontend/src/features/dwg-takeoff/lib/dwg-quantify-export.ts b/frontend/src/features/dwg-takeoff/lib/dwg-quantify-export.ts
+index b003ed11d..a6dd76ecc 100644
+--- a/frontend/src/features/dwg-takeoff/lib/dwg-quantify-export.ts
++++ b/frontend/src/features/dwg-takeoff/lib/dwg-quantify-export.ts
+@@ -81,7 +81,7 @@ export async function buildQuantifyWorkbook(
+   const mod = await import('exceljs');
+   const Ctor = (mod.Workbook ?? mod.default.Workbook) as typeof ExcelJS.Workbook;
+   const wb = new Ctor();
+-  wb.creator = 'OpenConstructionERP';
++  wb.creator = 'KGF-Construction';
+   wb.created = ctx.exportDate ?? new Date();
+ 
+   // Display measurement system for this written sheet. Storage is always
+diff --git a/frontend/src/features/file-manager/SharePage.tsx b/frontend/src/features/file-manager/SharePage.tsx
+index 33a0d9fa1..03b34131d 100644
+--- a/frontend/src/features/file-manager/SharePage.tsx
++++ b/frontend/src/features/file-manager/SharePage.tsx
+@@ -132,7 +132,7 @@ export function SharePage() {
+             <p className="mt-1 text-xs text-content-tertiary">
+               {t('share.page.subtitle', {
+                 defaultValue:
+-                  'Someone shared a file with you via OpenConstructionERP.',
++                  'Someone shared a file with you via KGF-Construction.',
+               })}
+             </p>
+           </div>
+@@ -308,7 +308,7 @@ export function SharePage() {
+         </div>
+ 
+         <p className="mt-4 text-center text-2xs text-content-quaternary">
+-          OpenConstructionERP · datadrivenconstruction.io
++          KGF-Construction · K Garden &amp; Fence
+         </p>
+       </div>
+     </div>
+diff --git a/frontend/src/features/file-manager/components/EmailDialog.tsx b/frontend/src/features/file-manager/components/EmailDialog.tsx
+index 8092d8e9c..e9a393ebb 100644
+--- a/frontend/src/features/file-manager/components/EmailDialog.tsx
++++ b/frontend/src/features/file-manager/components/EmailDialog.tsx
+@@ -100,7 +100,7 @@ export function EmailDialog({ open, row, onClose }: EmailDialogProps) {
+   const sampleBody = link
+     ? t('files.email.sample_body', {
+         defaultValue:
+-          'Hi,\n\nHere is the file you asked about - {{name}} ({{size}}).\nDownload link (expires {{expires}}):\n{{url}}\n\n- sent from OpenConstructionERP',
++          'Hi,\n\nHere is the file you asked about - {{name}} ({{size}}).\nDownload link (expires {{expires}}):\n{{url}}\n\n- sent from KGF-Construction',
+         name: row.name,
+         size: fmtBytes(link.size_bytes),
+         expires: new Date(link.expires_at).toLocaleString(getIntlLocale()),
+diff --git a/frontend/src/features/integrations/IntegrationsPage.tsx b/frontend/src/features/integrations/IntegrationsPage.tsx
+index 4fbec51d8..533147093 100644
+--- a/frontend/src/features/integrations/IntegrationsPage.tsx
++++ b/frontend/src/features/integrations/IntegrationsPage.tsx
+@@ -255,7 +255,7 @@ const CONNECTORS: ConnectorDef[] = [
+     setupSteps: [
+       { text: 'Open your Teams channel' },
+       { text: 'Click "..." → "Connectors" → "Incoming Webhook"' },
+-      { text: 'Name it "OpenConstructionERP" and click "Create"' },
++      { text: 'Name it "KGF-Construction" and click "Create"' },
+       { text: 'Copy the webhook URL' },
+       { text: 'Paste it below' },
+     ],
+diff --git a/frontend/src/features/integrations/integrationsGuide.ts b/frontend/src/features/integrations/integrationsGuide.ts
+index 472a6477d..1074d91c0 100644
+--- a/frontend/src/features/integrations/integrationsGuide.ts
++++ b/frontend/src/features/integrations/integrationsGuide.ts
+@@ -57,7 +57,7 @@ export const integrationsGuide: ModuleGuideContent = {
+       titleDefault: 'Automation and webhooks',
+       bodyKey: 'guide.integrations.automation.body',
+       bodyDefault:
+-        'A signed webhook sends events to any URL as an HTTP POST with optional HMAC signing. Point n8n, Zapier or Make at that endpoint to wire OpenConstructionERP into thousands of other apps through a single trigger node.',
++        'A signed webhook sends events to any URL as an HTTP POST with optional HMAC signing. Point n8n, Zapier or Make at that endpoint to wire KGF-Construction into thousands of other apps through a single trigger node.',
+     },
+     {
+       icon: 'Database',
+diff --git a/frontend/src/features/kg-assets/KgAssetsPage.tsx b/frontend/src/features/kg-assets/KgAssetsPage.tsx
+new file mode 100644
+index 000000000..87a26eb86
+--- /dev/null
++++ b/frontend/src/features/kg-assets/KgAssetsPage.tsx
+@@ -0,0 +1,509 @@
++/**
++ * K Garden company assets: staff phone lines, company vehicles, tools and consumables with their check
++ * status. Replaces the machinery-and-equipment page (the Equipment & Fleet page stays at /equipment/fleet).
++ * Layout follows K Garden's earlier asset app: summary cards, search and filters, then cards.
++ */
++import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
++import { Link, useSearchParams } from 'react-router-dom';
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
++import clsx from 'clsx';
++import {
++  AlertCircle, ArrowRight, Boxes, Camera, Car, CheckCheck, Clock, CreditCard, KeyRound, Loader2, MessageSquare,
++  Navigation, Phone, Plus, Search, Trash2, User, Users, Wrench, X, XCircle,
++} from 'lucide-react';
++import { useAuthStore } from '@/stores/useAuthStore';
++import { useNameCollator } from '@/shared/lib/collator';
++import { getNumberLocale } from '@/stores/usePreferencesStore';
++import {
++  CHECK_LABEL, ITEM_CATEGORY_LABEL, createAsset, deleteAsset, listAssets, num, photoUrl, thaiStamp, updateAsset,
++  uploadPhoto, type AssetKind, type CheckStatus, type KgAsset, type KgAssetInput,
++} from './api';
++
++type Tab = 'phone' | 'vehicle' | 'item';
++const TABS: { key: Tab; label: string; icon: typeof Users }[] = [
++  { key: 'phone', label: 'พนักงาน', icon: Users },
++  { key: 'vehicle', label: 'รถส่วนกลาง', icon: Car },
++  { key: 'item', label: 'วัสดุ', icon: Boxes },
++];
++// the reader's number style (the app's number locale), up to 2 decimals
++const fmt = (n: number) => new Intl.NumberFormat(getNumberLocale(), { maximumFractionDigits: 2 }).format(n);
++const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
++
++export function KgAssetsPage() {
++  const [params, setParams] = useSearchParams();
++  const tab = (['phone', 'vehicle', 'item'].includes(params.get('tab') || '') ? params.get('tab') : 'item') as Tab;
++  const role = useAuthStore((s) => s.userRole);
++  const canEdit = role === 'admin' || role === 'manager' || role === 'editor';
++  const canDelete = role === 'admin' || role === 'manager';
++  const byName = useNameCollator();
++  const { data = [], isLoading, error } = useQuery({ queryKey: ['kg-assets'], queryFn: listAssets });
++  const [editing, setEditing] = useState<KgAsset | 'new' | null>(null);
++  const rows = useMemo(
++    () => data.filter((a) => a.kind === tab).sort((x, y) => byName(x.name, y.name)),
++    [data, tab, byName],
++  );
++  const counts = useMemo(() => Object.fromEntries(TABS.map((t) => [t.key, data.filter((a) => a.kind === t.key).length])), [data]);
++
++  return (
++    <div className="mx-auto max-w-[1600px] space-y-5 pb-10">
++      <div className="sticky top-0 z-10 -mx-1 bg-surface-secondary/90 px-1 pb-2 pt-1 backdrop-blur">
++        <div className="flex flex-wrap items-center justify-between gap-2">
++          <div className="inline-flex rounded-2xl border border-border-light bg-surface-primary p-1" role="tablist">
++            {TABS.map((t) => (
++              <button
++                key={t.key}
++                role="tab"
++                aria-selected={tab === t.key}
++                onClick={() => setParams({ tab: t.key }, { replace: true })}
++                className={clsx(
++                  'flex items-center gap-2 rounded-xl px-3.5 py-2 text-sm font-medium transition',
++                  tab === t.key ? 'bg-oe-blue text-white shadow-sm' : 'text-content-secondary hover:bg-surface-secondary',
++                )}
++              >
++                <t.icon size={16} />
++                {t.label}
++                <span className={clsx('tabular-nums text-xs', tab === t.key ? 'text-white/80' : 'text-content-tertiary')}>{counts[t.key] ?? 0}</span>
++              </button>
++            ))}
++          </div>
++          <div className="flex items-center gap-2">
++            {canEdit && (
++              <button onClick={() => setEditing('new')} className="flex items-center gap-1.5 rounded-xl bg-oe-blue px-3.5 py-2 text-sm font-medium text-white hover:opacity-90">
++                <Plus size={16} /> เพิ่มรายการ
++              </button>
++            )}
++            <Link to="/equipment/fleet" className="flex items-center gap-1 rounded-xl border border-border-light bg-surface-primary px-3 py-2 text-xs text-content-secondary hover:text-content-primary">
++              ซ่อมบำรุงเครื่องจักร (ระบบเดิม) <ArrowRight size={14} />
++            </Link>
++          </div>
++        </div>
++      </div>
++
++      {isLoading && <div className="flex items-center gap-2 py-16 text-content-tertiary"><Loader2 className="animate-spin" size={18} /> กำลังโหลด…</div>}
++      {error && <div className="rounded-2xl border border-rose-300 bg-rose-50 p-4 text-sm text-rose-700">โหลดข้อมูลไม่สำเร็จ: {String((error as Error).message)}</div>}
++      {!isLoading && !error && tab === 'phone' && <PhonesTab rows={rows} onOpen={canEdit ? setEditing : undefined} />}
++      {!isLoading && !error && tab === 'vehicle' && <VehiclesTab rows={rows} onOpen={canEdit ? setEditing : undefined} />}
++      {!isLoading && !error && tab === 'item' && <ItemsTab rows={rows} onOpen={canEdit ? setEditing : undefined} />}
++
++      {editing && (
++        <EditDialog
++          asset={editing === 'new' ? null : editing}
++          kind={editing === 'new' ? tab : editing.kind}
++          canDelete={canDelete}
++          onClose={() => setEditing(null)}
++        />
++      )}
++    </div>
++  );
++}
++
++/* ── shared pieces ─────────────────────────────────────────────────────── */
++
++function Heading({ title, subtitle }: { title: string; subtitle: string }) {
++  return (
++    <div>
++      <h1 className="text-xl font-bold text-content-primary sm:text-2xl">{title}</h1>
++      <p className="mt-1 text-sm text-content-secondary">{subtitle}</p>
++    </div>
++  );
++}
++
++function Stat({ label, value, unit, tone }: { label: string; value: ReactNode; unit: string; tone?: 'blue' | 'green' }) {
++  return (
++    <div className="rounded-2xl border border-border-light bg-surface-primary p-4 sm:p-5">
++      <p className="text-xs font-medium text-content-tertiary">{label}</p>
++      <p className={clsx('mt-1.5 text-2xl font-bold tabular-nums', tone === 'blue' ? 'text-blue-600' : tone === 'green' ? 'text-emerald-600' : 'text-content-primary')}>
++        {value} <span className="text-sm font-medium text-content-tertiary">{unit}</span>
++      </p>
++    </div>
++  );
++}
++
++function SearchBox({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder: string }) {
++  return (
++    <div className="relative flex-1">
++      <Search size={18} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-content-tertiary" />
++      <input
++        value={value}
++        onChange={(e) => onChange(e.target.value)}
++        placeholder={placeholder}
++        className="w-full rounded-xl border border-border-light bg-surface-primary py-2.5 pl-10 pr-3 text-sm text-content-primary outline-none focus:border-oe-blue"
++      />
++    </div>
++  );
++}
++
++function Select({ value, onChange, options, label }: { value: string; onChange: (v: string) => void; options: [string, string][]; label?: string }) {
++  return (
++    <label className="flex items-center gap-2 text-sm text-content-secondary">
++      {label && <span className="shrink-0">{label}</span>}
++      <select value={value} onChange={(e) => onChange(e.target.value)} className="w-full rounded-xl border border-border-light bg-surface-primary px-3 py-2.5 text-sm text-content-primary outline-none focus:border-oe-blue">
++        {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
++      </select>
++    </label>
++  );
++}
++
++function Chip({ active, onClick, children, tone = 'slate' }: { active: boolean; onClick: () => void; children: ReactNode; tone?: 'slate' | 'green' | 'red' | 'orange' | 'yellow' | 'indigo' }) {
++  const tones = {
++    slate: 'border-border-light bg-surface-secondary text-content-secondary',
++    green: 'border-emerald-200 bg-emerald-50 text-emerald-700',
++    red: 'border-rose-200 bg-rose-50 text-rose-700',
++    orange: 'border-orange-200 bg-orange-50 text-orange-700',
++    yellow: 'border-amber-200 bg-amber-50 text-amber-700',
++    indigo: 'border-indigo-200 bg-indigo-50 text-indigo-700',
++  } as const;
++  return (
++    <button onClick={onClick} className={clsx('flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-sm font-medium transition', active ? 'border-slate-900 bg-slate-900 text-white dark:border-white dark:bg-white dark:text-slate-900' : tones[tone])}>
++      {children}
++    </button>
++  );
++}
++
++function Panel({ children }: { children: ReactNode }) {
++  return <div className="space-y-3 rounded-2xl border border-border-light bg-surface-primary p-4">{children}</div>;
++}
++
++function Empty() {
++  return <div className="rounded-2xl border border-dashed border-border-light py-14 text-center text-sm text-content-tertiary">ไม่พบรายการที่ตรงกับตัวกรอง</div>;
++}
++
++function AssetPhoto({ asset, className, placeholder }: { asset: KgAsset; className?: string; placeholder: ReactNode }) {
++  const ref = useRef<HTMLDivElement>(null);
++  const [url, setUrl] = useState<string | null>(null);
++  useEffect(() => {
++    if (!asset.has_photo || !ref.current) return;
++    let alive = true;
++    const io = new IntersectionObserver(([e]) => {
++      if (e?.isIntersecting) {
++        io.disconnect();
++        photoUrl(asset.id, asset.updated_at).then((u) => alive && setUrl(u));
++      }
++    }, { rootMargin: '300px' });
++    io.observe(ref.current);
++    return () => { alive = false; io.disconnect(); };
++  }, [asset.id, asset.has_photo, asset.updated_at]);
++  return (
++    <div ref={ref} className={clsx('flex items-center justify-center overflow-hidden bg-gradient-to-br from-surface-secondary to-slate-200/60 dark:to-slate-700/40', className)}>
++      {url ? <img src={url} alt={asset.name} className="h-full w-full object-contain" /> : placeholder}
++    </div>
++  );
++}
++
++/* ── staff phone lines ─────────────────────────────────────────────────── */
++
++function PhonesTab({ rows, onOpen }: { rows: KgAsset[]; onOpen?: (a: KgAsset) => void }) {
++  const [q, setQ] = useState('');
++  const [net, setNet] = useState('');
++  const [dept, setDept] = useState('');
++  const networks = [...new Set(rows.map((r) => str(r.attributes.network)).filter(Boolean) as string[])].sort();
++  const depts = [...new Set(rows.map((r) => r.category).filter(Boolean) as string[])].sort();
++  const shown = rows.filter((r) =>
++    (!net || r.attributes.network === net) && (!dept || r.category === dept) &&
++    (!q || [r.name, r.category, r.code].join(' ').toLowerCase().includes(q.toLowerCase())));
++  const fee = rows.reduce((s, r) => s + num(r.attributes.monthly_fee), 0);
++  return (
++    <div className="space-y-5">
++      <Heading title="ข้อมูลการติดต่อพนักงาน" subtitle="รายชื่อพนักงาน เบอร์โทรบริษัท เครือข่าย และค่าแพ็คเกจรายเดือน" />
++      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
++        <Stat label="พนักงานทั้งหมด" value={rows.length} unit="คน" />
++        <Stat label="ค่าแพ็คเกจรวมต่อเดือน" value={fmt(fee)} unit="บาท" />
++      </div>
++      <Panel>
++        <div className="flex flex-col gap-3 sm:flex-row">
++          <SearchBox value={q} onChange={setQ} placeholder="ค้นหาชื่อพนักงาน ตำแหน่ง เบอร์โทร…" />
++          <div className="sm:w-44"><Select value={net} onChange={setNet} options={[['', 'ทุกเครือข่าย'], ...networks.map((n): [string, string] => [n, n])]} /></div>
++        </div>
++        <div className="border-t border-border-light pt-3">
++          <Select label="ตำแหน่ง:" value={dept} onChange={setDept} options={[['', `ทุกตำแหน่ง (${rows.length})`], ...depts.map((d): [string, string] => [d, `${d} (${rows.filter((r) => r.category === d).length})`])]} />
++        </div>
++      </Panel>
++      {shown.length === 0 ? <Empty /> : (
++        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
++          {shown.map((r) => (
++            <div key={r.id} className="rounded-2xl border border-border-light bg-surface-primary p-5">
++              <button className="flex w-full items-start justify-between gap-3 text-left" onClick={() => onOpen?.(r)} disabled={!onOpen}>
++                <div className="min-w-0">
++                  <p className="truncate text-base font-bold text-content-primary">{r.name}</p>
++                  <p className="text-sm text-content-tertiary">{[r.category, str(r.attributes.network)].filter(Boolean).join(' · ')}</p>
++                </div>
++                <div className="shrink-0 text-right">
++                  <p className="text-lg font-bold tabular-nums text-content-primary">{fmt(num(r.attributes.monthly_fee))} ฿</p>
++                  <p className="text-xs text-content-tertiary">ต่อเดือน</p>
++                </div>
++              </button>
++              <div className="mt-4 flex items-center justify-between border-t border-border-light pt-3 text-sm">
++                <span className="text-content-tertiary">อัปเดตล่าสุด</span>
++                <span className="font-mono text-content-secondary">{thaiStamp(r)}</span>
++              </div>
++              {r.code && (
++                <a href={`tel:${r.code}`} className="mt-3 flex items-center justify-center gap-2 rounded-xl bg-blue-50 py-3 font-mono text-base text-blue-700 hover:bg-blue-100 dark:bg-blue-500/10 dark:text-blue-300">
++                  <Phone size={18} /> {r.code}
++                </a>
++              )}
++            </div>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
++
++/* ── company vehicles ──────────────────────────────────────────────────── */
++
++function VehiclesTab({ rows, onOpen }: { rows: KgAsset[]; onOpen?: (a: KgAsset) => void }) {
++  const [q, setQ] = useState('');
++  const [type, setType] = useState('');
++  const types = [...new Set(rows.map((r) => r.category).filter(Boolean) as string[])].sort();
++  const shown = rows.filter((r) => (!type || r.category === type) &&
++    (!q || [r.code, r.name, r.attributes.chassis_no, r.attributes.user].join(' ').toLowerCase().includes(q.toLowerCase())));
++  const yes = (v: unknown) => (v === true ? 'มี' : 'ไม่มี');
++  return (
++    <div className="space-y-5">
++      <Heading title="ทะเบียนรถส่วนกลาง" subtitle="ข้อมูลรถส่วนกลางของบริษัท ผู้ใช้งาน กุญแจสำรอง Fleet Card และ GPS" />
++      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
++        <Stat label="รถส่วนกลางทั้งหมด" value={rows.length} unit="คัน" />
++        <Stat label="ระบุผู้ใช้งานแล้ว" value={rows.filter((r) => str(r.attributes.user)).length} unit="คัน" />
++        <Stat label="มีกุญแจสำรอง" value={rows.filter((r) => str(r.attributes.spare_key)).length} unit="คัน" />
++      </div>
++      <Panel>
++        <SearchBox value={q} onChange={setQ} placeholder="ค้นหาเลขทะเบียน ยี่ห้อ รุ่น เลขตัวถัง ผู้ใช้งาน…" />
++        <Select value={type} onChange={setType} options={[['', 'รถทุกประเภท'], ...types.map((t): [string, string] => [t, `${t} (${rows.filter((r) => r.category === t).length})`])]} />
++      </Panel>
++      {shown.length === 0 ? <Empty /> : (
++        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
++          {shown.map((r) => (
++            <button key={r.id} onClick={() => onOpen?.(r)} disabled={!onOpen} className="overflow-hidden rounded-2xl border border-border-light bg-surface-primary text-left">
++              <AssetPhoto asset={r} className="h-48" placeholder={<div className="flex flex-col items-center gap-1 text-content-tertiary"><Car size={28} /><span className="text-sm">ยังไม่มีรูปรถ</span></div>} />
++              <div className="space-y-3 p-5">
++                <div className="flex items-start justify-between gap-3">
++                  <div>
++                    <span className="inline-block rounded-lg border border-border-light bg-surface-secondary px-2.5 py-1 font-semibold text-content-primary">{r.code || '-'}</span>
++                    <p className="mt-1 text-sm text-content-tertiary">{r.category}</p>
++                  </div>
++                  <p className="text-right font-semibold text-content-primary">{r.name}{str(r.attributes.color) ? ` · สี ${r.attributes.color}` : ''}</p>
++                </div>
++                <div className="grid grid-cols-2 gap-x-4 gap-y-3 border-t border-border-light pt-3 text-sm">
++                  <Field label="เลขตัวถัง" value={str(r.attributes.chassis_no) || '-'} />
++                  <Field icon={User} label="ผู้ใช้งาน" value={str(r.attributes.user) || '-'} />
++                  <Field icon={KeyRound} label="กุญแจสำรอง" value={str(r.attributes.spare_key) || '-'} />
++                  <Field icon={CreditCard} label="Fleet Card" value={yes(r.attributes.fleet_card)} />
++                  <Field icon={Navigation} label="GPS" value={yes(r.attributes.gps)} />
++                </div>
++              </div>
++              <div className="border-t border-border-light bg-surface-secondary/60 px-5 py-2.5 font-mono text-xs text-content-tertiary">อัปเดต {thaiStamp(r)}</div>
++            </button>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
++
++function Field({ label, value, icon: Icon }: { label: string; value: string; icon?: typeof User }) {
++  return (
++    <div className="min-w-0">
++      <p className="flex items-center gap-1 text-content-tertiary">{Icon && <Icon size={14} />}{label}</p>
++      <p className="truncate font-medium text-content-primary">{value}</p>
++    </div>
++  );
++}
++
++/* ── tools and consumables ─────────────────────────────────────────────── */
++
++type CheckFilter = '' | CheckStatus | 'recheck' | 'note';
++
++function ItemsTab({ rows, onOpen }: { rows: KgAsset[]; onOpen?: (a: KgAsset) => void }) {
++  const [q, setQ] = useState('');
++  const [cat, setCat] = useState('');
++  const [check, setCheck] = useState<CheckFilter>('');
++  const inCat = rows.filter((r) => !cat || r.category === cat);
++  const match = (r: KgAsset, f: CheckFilter) =>
++    !f || (f === 'recheck' ? r.recheck : f === 'note' ? !!r.note : r.check_status === f);
++  const shown = inCat.filter((r) => match(r, check) &&
++    (!q || [r.name, r.description, r.note].join(' ').toLowerCase().includes(q.toLowerCase())));
++  const n = (f: CheckFilter) => inCat.filter((r) => match(r, f)).length;
++  return (
++    <div className="space-y-5">
++      <Heading title="รายการวัสดุและเครื่องมือ" subtitle="ตรวจสอบรายการเครื่องมือช่างและวัสดุสิ้นเปลืองในระบบของบริษัท" />
++      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
++        <Stat label="รายการทั้งหมด" value={rows.length} unit="รายการ" />
++        <Stat label="เครื่องมือช่าง" value={rows.filter((r) => r.category === 'tool').length} unit="รายการ" tone="blue" />
++        <Stat label="วัสดุสิ้นเปลือง" value={rows.filter((r) => r.category === 'consumable').length} unit="รายการ" tone="green" />
++      </div>
++      <Panel>
++        <SearchBox value={q} onChange={setQ} placeholder="ค้นหาชื่อสินค้า รายละเอียด หรือหมายเหตุ…" />
++        <div className="flex flex-wrap gap-2">
++          <Chip active={cat === ''} onClick={() => setCat('')}>ทั้งหมด ({rows.length})</Chip>
++          {['tool', 'consumable'].map((c) => (
++            <Chip key={c} active={cat === c} onClick={() => setCat(c)}>{ITEM_CATEGORY_LABEL[c]} ({rows.filter((r) => r.category === c).length})</Chip>
++          ))}
++        </div>
++        <div className="flex flex-wrap items-center gap-2 border-t border-border-light pt-3">
++          <span className="text-sm text-content-secondary">สถานะตรวจเช็ค:</span>
++          <Chip active={check === ''} onClick={() => setCheck('')}>ทุกสถานะ ({inCat.length})</Chip>
++          <Chip tone="green" active={check === 'checked_complete'} onClick={() => setCheck('checked_complete')}><CheckCheck size={15} /> ตรวจสอบแล้ว ครบ ({n('checked_complete')})</Chip>
++          <Chip tone="red" active={check === 'checked_incomplete'} onClick={() => setCheck('checked_incomplete')}><XCircle size={15} /> ตรวจสอบแล้ว ไม่ครบ ({n('checked_incomplete')})</Chip>
++          <Chip tone="orange" active={check === 'recheck'} onClick={() => setCheck('recheck')}><AlertCircle size={15} /> รอตรวจสอบเพิ่ม ({n('recheck')})</Chip>
++          <Chip tone="yellow" active={check === 'not_checked'} onClick={() => setCheck('not_checked')}><Clock size={15} /> ยังไม่ตรวจ ({n('not_checked')})</Chip>
++          <Chip tone="indigo" active={check === 'note'} onClick={() => setCheck('note')}><MessageSquare size={15} /> มีหมายเหตุ ({n('note')})</Chip>
++        </div>
++      </Panel>
++      {shown.length === 0 ? <Empty /> : (
++        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
++          {shown.map((r) => <ItemCard key={r.id} r={r} onOpen={onOpen} />)}
++        </div>
++      )}
++    </div>
++  );
++}
++
++function StatusBadge({ s }: { s: CheckStatus }) {
++  const cls = {
++    checked_complete: 'border-emerald-200 bg-emerald-50 text-emerald-700',
++    checked_incomplete: 'border-rose-200 bg-rose-50 text-rose-700',
++    not_checked: 'border-amber-200 bg-amber-50 text-amber-700',
++  }[s];
++  const Icon = s === 'checked_complete' ? CheckCheck : s === 'checked_incomplete' ? XCircle : Clock;
++  return <span className={clsx('inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold', cls)}><Icon size={14} />{CHECK_LABEL[s]}</span>;
++}
++
++function ItemCard({ r, onOpen }: { r: KgAsset; onOpen?: (a: KgAsset) => void }) {
++  const border = r.check_status === 'checked_complete' ? 'border-emerald-300' : r.check_status === 'checked_incomplete' ? 'border-rose-300' : 'border-border-light';
++  return (
++    <button onClick={() => onOpen?.(r)} disabled={!onOpen} className={clsx('flex flex-row overflow-hidden rounded-2xl border bg-surface-primary text-left sm:flex-col', border)}>
++      <AssetPhoto asset={r} className="m-3 h-32 w-28 shrink-0 rounded-xl border border-border-light sm:m-0 sm:h-44 sm:w-full sm:rounded-none sm:border-0 sm:border-b" placeholder={<Wrench size={26} className="text-content-tertiary" />} />
++      <div className="flex min-w-0 flex-1 flex-col">
++        <div className="flex-1 space-y-2 p-3 sm:p-4">
++          <div className="flex items-start justify-between gap-2">
++            <span className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700">
++              <Wrench size={12} /> {ITEM_CATEGORY_LABEL[r.category || ''] || r.category}
++            </span>
++            <div className="text-right">
++              <p className="text-[11px] text-content-tertiary">จำนวน</p>
++              <p className="text-lg font-semibold tabular-nums leading-none text-content-primary">{fmt(num(r.quantity))}</p>
++            </div>
++          </div>
++          <p className="line-clamp-2 font-bold text-content-primary">{r.name}</p>
++          <p className="line-clamp-2 text-sm text-content-tertiary">{r.description || 'ไม่มีรายละเอียดเพิ่มเติม'}</p>
++          <div className="flex flex-wrap gap-1.5 border-t border-border-light pt-2">
++            <StatusBadge s={r.check_status} />
++            {r.recheck && <span className="inline-flex items-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1 text-xs font-semibold text-orange-700"><AlertCircle size={14} />รอตรวจสอบเพิ่ม</span>}
++          </div>
++          {r.note && <p className="rounded-lg bg-surface-secondary px-2.5 py-1.5 text-xs font-medium text-content-secondary">หมายเหตุ: {r.note}</p>}
++        </div>
++        <div className="border-t border-border-light bg-surface-secondary/60 px-4 py-2 text-xs text-content-tertiary">{thaiStamp(r)}</div>
++      </div>
++    </button>
++  );
++}
++
++/* ── add / edit ────────────────────────────────────────────────────────── */
++
++function EditDialog({ asset, kind, canDelete, onClose }: { asset: KgAsset | null; kind: AssetKind; canDelete: boolean; onClose: () => void }) {
++  const qc = useQueryClient();
++  const a = asset?.attributes ?? {};
++  const [f, setF] = useState({
++    name: asset?.name ?? '', category: asset?.category ?? (kind === 'item' ? 'tool' : ''), code: asset?.code ?? '',
++    description: asset?.description ?? '', quantity: asset?.quantity != null ? String(num(asset.quantity)) : '',
++    check_status: (asset?.check_status ?? 'not_checked') as CheckStatus, recheck: asset?.recheck ?? false, note: asset?.note ?? '',
++    network: String(a.network ?? ''), monthly_fee: a.monthly_fee != null ? String(a.monthly_fee) : '',
++    color: String(a.color ?? ''), chassis_no: String(a.chassis_no ?? ''), user: String(a.user ?? ''), spare_key: String(a.spare_key ?? ''),
++    fleet_card: a.fleet_card === true, gps: a.gps === true,
++  });
++  const [file, setFile] = useState<File | null>(null);
++  const [err, setErr] = useState('');
++  const set = (k: keyof typeof f) => (v: string | boolean) => setF((s) => ({ ...s, [k]: v }));
++  const save = useMutation({
++    mutationFn: async () => {
++      const attributes: Record<string, unknown> = { ...a };
++      delete attributes.source_updated; // edited here: the card now shows this edit's time
++      if (kind === 'phone') Object.assign(attributes, { network: f.network || null, monthly_fee: f.monthly_fee ? num(f.monthly_fee) : 0 });
++      if (kind === 'vehicle') Object.assign(attributes, { color: f.color || null, chassis_no: f.chassis_no || null, user: f.user || null, spare_key: f.spare_key || null, fleet_card: f.fleet_card, gps: f.gps });
++      const body: KgAssetInput = {
++        name: f.name, category: f.category || null, code: f.code || null, description: f.description || null,
++        note: f.note || null, attributes,
++        ...(kind === 'item' ? { quantity: f.quantity === '' ? null : num(f.quantity), check_status: f.check_status, recheck: f.recheck } : {}),
++      };
++      const saved = asset ? await updateAsset(asset.id, body) : await createAsset({ ...body, kind });
++      return file ? uploadPhoto(saved.id, file) : saved;
++    },
++    onSuccess: () => { qc.invalidateQueries({ queryKey: ['kg-assets'] }); onClose(); },
++    onError: (e: Error) => setErr(e.message),
++  });
++  const remove = useMutation({
++    mutationFn: () => deleteAsset(asset!.id),
++    onSuccess: () => { qc.invalidateQueries({ queryKey: ['kg-assets'] }); onClose(); },
++    onError: (e: Error) => setErr(e.message),
++  });
++  const title = { phone: 'เบอร์โทรพนักงาน', vehicle: 'รถส่วนกลาง', item: 'วัสดุ / เครื่องมือ' }[kind];
++  const input = 'w-full rounded-xl border border-border-light bg-surface-primary px-3 py-2 text-sm text-content-primary outline-none focus:border-oe-blue';
++  const L = ({ label, children }: { label: string; children: ReactNode }) => <label className="block space-y-1 text-sm"><span className="text-content-secondary">{label}</span>{children}</label>;
++  return (
++    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-4" onClick={onClose}>
++      <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-t-2xl bg-surface-primary p-5 shadow-xl sm:rounded-2xl" onClick={(e) => e.stopPropagation()}>
++        <div className="mb-4 flex items-center justify-between">
++          <h2 className="text-lg font-bold text-content-primary">{asset ? 'แก้ไข' : 'เพิ่ม'}{title}</h2>
++          <button onClick={onClose} aria-label="ปิด" className="rounded-lg p-1 text-content-tertiary hover:bg-surface-secondary"><X size={20} /></button>
++        </div>
++        <div className="space-y-3">
++          {kind === 'item' && (
++            <>
++              <div className="flex flex-wrap gap-2">
++                {(['checked_complete', 'checked_incomplete', 'not_checked'] as CheckStatus[]).map((s) => (
++                  <Chip key={s} tone={s === 'checked_complete' ? 'green' : s === 'checked_incomplete' ? 'red' : 'yellow'} active={f.check_status === s} onClick={() => set('check_status')(s)}>{CHECK_LABEL[s]}</Chip>
++                ))}
++                <Chip tone="orange" active={f.recheck} onClick={() => set('recheck')(!f.recheck)}><AlertCircle size={15} /> รอตรวจสอบเพิ่ม</Chip>
++              </div>
++              <div className="grid grid-cols-2 gap-3">
++                <L label="ประเภท"><select className={input} value={f.category} onChange={(e) => set('category')(e.target.value)}><option value="tool">เครื่องมือช่าง</option><option value="consumable">วัสดุสิ้นเปลือง</option></select></L>
++                <L label="จำนวน"><input className={input} inputMode="decimal" value={f.quantity} onChange={(e) => set('quantity')(e.target.value)} /></L>
++              </div>
++            </>
++          )}
++          <L label={kind === 'phone' ? 'ชื่อพนักงาน / ตำแหน่ง' : kind === 'vehicle' ? 'ยี่ห้อ / รุ่น' : 'ชื่อรายการ'}><input className={input} value={f.name} onChange={(e) => set('name')(e.target.value)} /></L>
++          {kind === 'phone' && (
++            <div className="grid grid-cols-2 gap-3">
++              <L label="เบอร์โทร"><input className={input} inputMode="tel" value={f.code} onChange={(e) => set('code')(e.target.value)} /></L>
++              <L label="แผนก"><input className={input} value={f.category} onChange={(e) => set('category')(e.target.value)} /></L>
++              <L label="เครือข่าย"><input className={input} value={f.network} onChange={(e) => set('network')(e.target.value)} /></L>
++              <L label="ค่าแพ็คเกจ / เดือน (บาท)"><input className={input} inputMode="decimal" value={f.monthly_fee} onChange={(e) => set('monthly_fee')(e.target.value)} /></L>
++            </div>
++          )}
++          {kind === 'vehicle' && (
++            <div className="grid grid-cols-2 gap-3">
++              <L label="ทะเบียน"><input className={input} value={f.code} onChange={(e) => set('code')(e.target.value)} /></L>
++              <L label="ประเภทรถ"><input className={input} value={f.category} onChange={(e) => set('category')(e.target.value)} /></L>
++              <L label="สี"><input className={input} value={f.color} onChange={(e) => set('color')(e.target.value)} /></L>
++              <L label="เลขตัวถัง"><input className={input} value={f.chassis_no} onChange={(e) => set('chassis_no')(e.target.value)} /></L>
++              <L label="ผู้ใช้งาน"><input className={input} value={f.user} onChange={(e) => set('user')(e.target.value)} /></L>
++              <L label="กุญแจสำรอง"><input className={input} value={f.spare_key} onChange={(e) => set('spare_key')(e.target.value)} /></L>
++              <label className="flex items-center gap-2 text-sm text-content-secondary"><input type="checkbox" checked={f.fleet_card} onChange={(e) => set('fleet_card')(e.target.checked)} /> มี Fleet Card</label>
++              <label className="flex items-center gap-2 text-sm text-content-secondary"><input type="checkbox" checked={f.gps} onChange={(e) => set('gps')(e.target.checked)} /> มี GPS</label>
++            </div>
++          )}
++          {kind !== 'phone' && <L label="รายละเอียด"><textarea className={input} rows={2} value={f.description} onChange={(e) => set('description')(e.target.value)} /></L>}
++          <L label="หมายเหตุ"><input className={input} value={f.note} onChange={(e) => set('note')(e.target.value)} placeholder={kind === 'item' ? 'เช่น ขาด 1, เกิน 2' : ''} /></L>
++          {kind !== 'phone' && (
++            <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-dashed border-border-light px-3 py-2.5 text-sm text-content-secondary hover:bg-surface-secondary">
++              <Camera size={18} /> {file ? file.name : asset?.has_photo ? 'เปลี่ยนรูป' : 'เพิ่มรูป'}
++              <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" className="hidden" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
++            </label>
++          )}
++          {err && <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{err}</p>}
++        </div>
++        <div className="mt-5 flex items-center justify-between gap-2">
++          {asset && canDelete ? (
++            <button onClick={() => window.confirm('ลบรายการนี้? ลบแล้วกู้คืนไม่ได้') && remove.mutate()} className="flex items-center gap-1 rounded-xl px-3 py-2 text-sm text-rose-600 hover:bg-rose-50"><Trash2 size={16} /> ลบ</button>
++          ) : <span />}
++          <div className="flex gap-2">
++            <button onClick={onClose} className="rounded-xl border border-border-light px-4 py-2 text-sm text-content-secondary">ยกเลิก</button>
++            <button disabled={!f.name.trim() || save.isPending} onClick={() => save.mutate()} className="flex items-center gap-1.5 rounded-xl bg-oe-blue px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
++              {save.isPending && <Loader2 size={16} className="animate-spin" />} บันทึก
++            </button>
++          </div>
++        </div>
++      </div>
++    </div>
++  );
++}
+diff --git a/frontend/src/features/kg-assets/api.ts b/frontend/src/features/kg-assets/api.ts
+new file mode 100644
+index 000000000..d58569bc9
+--- /dev/null
++++ b/frontend/src/features/kg-assets/api.ts
+@@ -0,0 +1,80 @@
++/**
++ * K Garden company assets (backend: app/modules/kg_assets, /api/v1/kg-assets).
++ * Staff phone lines, company vehicles, tools / consumables with a check status.
++ */
++import { apiDelete, apiGet, apiPatch, apiPost, fetchWithAuth } from '@/shared/lib/api';
++
++export type AssetKind = 'phone' | 'vehicle' | 'item';
++export type CheckStatus = 'not_checked' | 'checked_complete' | 'checked_incomplete';
++
++export interface KgAsset {
++  id: string;
++  kind: AssetKind;
++  name: string;
++  category: string | null;
++  code: string | null;
++  description: string | null;
++  quantity: string | number | null;
++  check_status: CheckStatus;
++  recheck: boolean;
++  note: string | null;
++  attributes: Record<string, unknown>;
++  has_photo: boolean;
++  created_at: string;
++  updated_at: string;
++}
++
++export type KgAssetInput = Partial<Omit<KgAsset, 'id' | 'has_photo' | 'created_at' | 'updated_at'>> & { kind?: AssetKind };
++
++export const listAssets = () => apiGet<KgAsset[]>('/v1/kg-assets/');
++export const createAsset = (body: KgAssetInput) => apiPost<KgAsset, KgAssetInput>('/v1/kg-assets/', body);
++export const updateAsset = (id: string, body: KgAssetInput) => apiPatch<KgAsset, KgAssetInput>(`/v1/kg-assets/${id}`, body);
++export const deleteAsset = (id: string) => apiDelete(`/v1/kg-assets/${id}`);
++
++export async function uploadPhoto(id: string, file: File): Promise<KgAsset> {
++  const form = new FormData();
++  form.append('file', file);
++  const res = await fetchWithAuth(`/api/v1/kg-assets/${id}/photo`, { method: 'PUT', body: form });
++  if (!res.ok) {
++    const body = await res.json().catch(() => ({}));
++    throw new Error(body.detail || `อัปโหลดรูปไม่สำเร็จ (${res.status})`);
++  }
++  return res.json();
++}
++
++/** Photo as an object URL (the photo needs the sign-in token, so it cannot be a plain <img src>). */
++const cache = new Map<string, Promise<string | null>>();
++export function photoUrl(id: string, version: string): Promise<string | null> {
++  const key = `${id}@${version}`;
++  if (!cache.has(key)) {
++    cache.set(
++      key,
++      fetchWithAuth(`/api/v1/kg-assets/${id}/photo`)
++        .then(async (r) => (r.ok ? URL.createObjectURL(await r.blob()) : null))
++        .catch(() => null),
++    );
++  }
++  return cache.get(key)!;
++}
++
++export const CHECK_LABEL: Record<CheckStatus, string> = {
++  checked_complete: 'ตรวจสอบแล้ว ครบ',
++  checked_incomplete: 'ตรวจสอบแล้ว ไม่ครบ',
++  not_checked: 'ยังไม่ตรวจ',
++};
++export const ITEM_CATEGORY_LABEL: Record<string, string> = { tool: 'เครื่องมือช่าง', consumable: 'วัสดุสิ้นเปลือง' };
++
++export function num(v: unknown): number {
++  const n = typeof v === 'number' ? v : parseFloat(String(v ?? ''));
++  return Number.isFinite(n) ? n : 0;
++}
++
++/** "30/11/69 15:37 น." as in the earlier app (Thai Buddhist year, 2 digits). */
++export function thaiStamp(a: KgAsset): string {
++  // imported rows keep the earlier app's time until someone edits them here (the edit drops source_updated)
++  const src = a.attributes?.source_updated;
++  if (typeof src === 'string' && src) return src;
++  const d = new Date(a.updated_at);
++  const p = (n: number) => String(n).padStart(2, '0');
++  return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${String(d.getFullYear() + 543).slice(-2)} ${p(d.getHours())}:${p(d.getMinutes())} น.`;
++}
+diff --git a/frontend/src/features/kg-assets/index.ts b/frontend/src/features/kg-assets/index.ts
+new file mode 100644
+index 000000000..db03b1c38
+--- /dev/null
++++ b/frontend/src/features/kg-assets/index.ts
+@@ -0,0 +1 @@
++export { KgAssetsPage } from './KgAssetsPage';
+diff --git a/frontend/src/features/match-elements/EmbedderStatusCard.tsx b/frontend/src/features/match-elements/EmbedderStatusCard.tsx
+index 1cdba5ada..31a3bbe59 100644
+--- a/frontend/src/features/match-elements/EmbedderStatusCard.tsx
++++ b/frontend/src/features/match-elements/EmbedderStatusCard.tsx
+@@ -197,13 +197,13 @@ export function installSentence(status: EmbedderStatus, t: TFunction): string {
+   const general = () =>
+     t(
+       'match_elements.embedder_required_body',
+-      'OpenConstructionERP uses BGE-M3 - a free, open-source multilingual encoder by BAAI. It runs entirely on your machine. No API key. No cloud calls. Install once with one command:',
++      'KGF-Construction uses BGE-M3 - a free, open-source multilingual encoder by BAAI. It runs entirely on your machine. No API key. No cloud calls. Install once with one command:',
+     );
+ 
+   if (status.install_hint_code === 'frozen_no_extra') {
+     return t(
+       'match_elements.embedder_required_frozen',
+-      'OpenConstructionERP uses BGE-M3, a free, open-source multilingual encoder by BAAI that runs entirely on your machine. This desktop build ships a fixed set of packages, so the model cannot be added here. Use the server install, or a desktop build that already includes it.',
++      'KGF-Construction uses BGE-M3, a free, open-source multilingual encoder by BAAI that runs entirely on your machine. This desktop build ships a fixed set of packages, so the model cannot be added here. Use the server install, or a desktop build that already includes it.',
+     );
+   }
+   if (status.install_hint_code === 'pip') return general();
+diff --git a/frontend/src/features/onboarding/OnboardingWizard.tsx b/frontend/src/features/onboarding/OnboardingWizard.tsx
+index d09318de7..b8b1a50fe 100644
+--- a/frontend/src/features/onboarding/OnboardingWizard.tsx
++++ b/frontend/src/features/onboarding/OnboardingWizard.tsx
+@@ -1136,7 +1136,7 @@ function StepWelcome({
+       </Badge>
+ 
+       <h1 className="text-2xl sm:text-3xl font-bold text-content-primary tracking-tight">
+-        {t('onboarding.welcome_title', { defaultValue: 'Welcome to OpenConstructionERP' })}
++        {t('onboarding.welcome_title', { defaultValue: 'Welcome to KGF-Construction' })}
+       </h1>
+ 
+       <p className="mt-2 max-w-md text-sm sm:text-base text-content-secondary leading-relaxed">
+@@ -4640,7 +4640,7 @@ export function OnboardingWizard() {
+   // and re-translated on a language switch in step 1.
+   const brandName = useBrandingStore((s) => (s.companyName.trim() ? s.companyName.trim() : null));
+   useEffect(() => {
+-    document.title = `${t('onboarding.page_title', { defaultValue: 'Getting started' })} | ${brandName ?? 'OpenConstructionERP'}`;
++    document.title = `${t('onboarding.page_title', { defaultValue: 'Getting started' })} | ${brandName ?? 'KGF-Construction'}`;
+   }, [t, i18nInstance.language, brandName]);
+   const [step, setStep] = useState(0);
+   const [selectedLang, setSelectedLang] = useState(() => i18n.language?.split('-')[0] || 'en');
+@@ -4651,7 +4651,7 @@ export function OnboardingWizard() {
+   );
+ 
+   /* ONBOARD-MODAL: the wizard itself had NO completed-flag guard — it
+-     always rendered step 0 ("Welcome to OpenConstructionERP"). It is only
++     always rendered step 0 ("Welcome to KGF-Construction"). It is only
+      mounted at the /onboarding route, but anything that routes there
+      (the dashboard first-run redirect, a stale bookmark, a back-button,
+      QA navigation) re-showed the welcome modal even for users who already
+diff --git a/frontend/src/features/portal/PortalHomePage.tsx b/frontend/src/features/portal/PortalHomePage.tsx
+index 873efc09b..63d94b46b 100644
+--- a/frontend/src/features/portal/PortalHomePage.tsx
++++ b/frontend/src/features/portal/PortalHomePage.tsx
+@@ -203,7 +203,7 @@ export function PortalHomePage() {
+           className="mt-4 inline-flex items-center gap-1.5 text-sm font-medium text-oe-blue transition-colors hover:underline"
+         >
+           <ArrowLeft size={14} />
+-          {t('homeportal.back_to_app', { defaultValue: 'Back to OpenConstructionERP' })}
++          {t('homeportal.back_to_app', { defaultValue: 'Back to KGF-Construction' })}
+         </Link>
+       </CenteredShell>
+     );
+diff --git a/frontend/src/features/portal/PortalPaymentsPage.tsx b/frontend/src/features/portal/PortalPaymentsPage.tsx
+index f9825bd38..bd29b217f 100644
+--- a/frontend/src/features/portal/PortalPaymentsPage.tsx
++++ b/frontend/src/features/portal/PortalPaymentsPage.tsx
+@@ -145,14 +145,14 @@ export function PortalPaymentsPage() {
+           </div>
+         </Card>
+         {/* Escape hatch — a stranded internal user (no magic link, no app
+-            shell) can get back into OpenConstructionERP instead of being
++            shell) can get back into KGF-Construction instead of being
+             trapped on the sign-in wall. */}
+         <Link
+           to={escapeTo}
+           className="mt-4 inline-flex items-center gap-1.5 text-sm font-medium text-oe-blue transition-colors hover:underline"
+         >
+           <ArrowLeft size={14} />
+-          {t('payportal.back_to_app', { defaultValue: 'Back to OpenConstructionERP' })}
++          {t('payportal.back_to_app', { defaultValue: 'Back to KGF-Construction' })}
+         </Link>
+       </CenteredShell>
+     );
+diff --git a/frontend/src/features/property-dev/DocumentTemplatesSettingsPage.tsx b/frontend/src/features/property-dev/DocumentTemplatesSettingsPage.tsx
+index cc9d1ebb2..f54366fbb 100644
+--- a/frontend/src/features/property-dev/DocumentTemplatesSettingsPage.tsx
++++ b/frontend/src/features/property-dev/DocumentTemplatesSettingsPage.tsx
+@@ -286,7 +286,7 @@ export function DocumentTemplatesSettingsPage() {
+         })}
+         subtitle={t('property_dev.doc_templates.intro', {
+           defaultValue:
+-            'Document templates power the PDF documents OpenConstructionERP generates for buyer journeys, reservation receipts, SPA contracts, handover protocols, warranty certificates. Pick a built-in template, preview it for your country or regulator, or upload your own .docx / .html / .pdf template.',
++            'Document templates power the PDF documents KGF-Construction generates for buyer journeys, reservation receipts, SPA contracts, handover protocols, warranty certificates. Pick a built-in template, preview it for your country or regulator, or upload your own .docx / .html / .pdf template.',
+         })}
+         actions={
+           <Button
+diff --git a/frontend/src/features/property-dev/ValidationRulesSettingsPage.tsx b/frontend/src/features/property-dev/ValidationRulesSettingsPage.tsx
+index 892061daf..67ab1c5b4 100644
+--- a/frontend/src/features/property-dev/ValidationRulesSettingsPage.tsx
++++ b/frontend/src/features/property-dev/ValidationRulesSettingsPage.tsx
+@@ -115,7 +115,7 @@ export function ValidationRulesSettingsPage() {
+               <p>
+                 {t('validation_rules.intro_1', {
+                   defaultValue:
+-                    'All validation rules built into OpenConstructionERP. Use this catalogue to see what gets checked on every import (BOQs, CAD models, tender data, takeoff results).',
++                    'All validation rules built into KGF-Construction. Use this catalogue to see what gets checked on every import (BOQs, CAD models, tender data, takeoff results).',
+                 })}
+               </p>
+               <p>
+diff --git a/frontend/src/features/reports/ReportsPage.tsx b/frontend/src/features/reports/ReportsPage.tsx
+index 2bd4ade4b..2fe0703b6 100644
+--- a/frontend/src/features/reports/ReportsPage.tsx
++++ b/frontend/src/features/reports/ReportsPage.tsx
+@@ -957,7 +957,7 @@ async function downloadProgressReport(
+     }
+   } catch { /* skip */ }
+ 
+-  htmlParts.push(`<p class="footer">${esc(t('reports.html_footer', { defaultValue: 'Report generated by OpenConstructionERP on {{date}}', date: new Date().toLocaleString(lang) }))}</p>`);
++  htmlParts.push(`<p class="footer">${esc(t('reports.html_footer', { defaultValue: 'Report generated by KGF-Construction on {{date}}', date: new Date().toLocaleString(lang) }))}</p>`);
+   htmlParts.push('</body></html>');
+ 
+   const blob = new Blob([htmlParts.join('\n')], { type: 'text/html' });
+@@ -1604,7 +1604,7 @@ export function ReportsPage() {
+                 htmlParts.push(`<p>${esc(t('reports.html_sustainability_hint', { defaultValue: 'Enable the Sustainability module for embodied carbon analysis.' }))}</p>`);
+               }
+ 
+-              htmlParts.push(`<p class="generated">${esc(t('reports.html_footer', { defaultValue: 'Report generated by OpenConstructionERP on {{date}}', date: new Date().toLocaleString(lang) }))}</p>`);
++              htmlParts.push(`<p class="generated">${esc(t('reports.html_footer', { defaultValue: 'Report generated by KGF-Construction on {{date}}', date: new Date().toLocaleString(lang) }))}</p>`);
+               htmlParts.push('</body></html>');
+ 
+               const htmlContent = htmlParts.join('\n');
+diff --git a/frontend/src/features/settings/SettingsPage.tsx b/frontend/src/features/settings/SettingsPage.tsx
+index 67e0d7d14..890707acb 100644
+--- a/frontend/src/features/settings/SettingsPage.tsx
++++ b/frontend/src/features/settings/SettingsPage.tsx
+@@ -1774,7 +1774,7 @@ export function SettingsPage() {
+               to="/about"
+               className="inline-flex items-center gap-1 text-xs text-content-tertiary hover:text-oe-blue transition-colors"
+             >
+-              {t('settings.about_link', { defaultValue: 'About OpenConstructionERP' })}
++              {t('settings.about_link', { defaultValue: 'About KGF-Construction' })}
+               <ChevronRight size={11} />
+             </Link>
+           </div>
+@@ -1944,7 +1944,7 @@ export function SettingsPage() {
+                         {t('settings.sign_out_title', { defaultValue: 'Sign out of all sessions' })}
+                       </p>
+                       <p className="text-xs text-content-secondary mt-0.5">
+-                        {t('settings.sign_out_desc', { defaultValue: 'You will need to enter your credentials to access OpenConstructionERP again.' })}
++                        {t('settings.sign_out_desc', { defaultValue: 'You will need to enter your credentials to access KGF-Construction again.' })}
+                       </p>
+                     </div>
+                     <Button
+@@ -2316,7 +2316,7 @@ export function SettingsPage() {
+               to="/about"
+               className="inline-flex items-center gap-1 text-sm text-content-tertiary hover:text-oe-blue transition-colors"
+             >
+-              {t('settings.about_link', { defaultValue: 'About OpenConstructionERP' })}
++              {t('settings.about_link', { defaultValue: 'About KGF-Construction' })}
+               <ChevronRight size={12} />
+             </Link>
+           </div>
+diff --git a/frontend/src/features/takeoff/lib/takeoff-export.ts b/frontend/src/features/takeoff/lib/takeoff-export.ts
+index 22331269e..59c85af33 100644
+--- a/frontend/src/features/takeoff/lib/takeoff-export.ts
++++ b/frontend/src/features/takeoff/lib/takeoff-export.ts
+@@ -777,7 +777,7 @@ export async function buildTakeoffWorkbook(
+   const ExcelJsMod = await import('exceljs');
+   const ExcelJsCtor = (ExcelJsMod.Workbook ?? ExcelJsMod.default.Workbook) as typeof ExcelJS.Workbook;
+   const wb = new ExcelJsCtor();
+-  wb.creator = 'OpenConstructionERP';
++  wb.creator = 'KGF-Construction';
+   wb.created = ctx.exportDate ?? new Date();
+   // Stored quantities are metric-canonical (D-TKC-016); convert values +
+   // units to the user's system at the export boundary. Metric is a
+diff --git a/frontend/src/modules/gaeb-exchange/data/gaebExport.ts b/frontend/src/modules/gaeb-exchange/data/gaebExport.ts
+index b057ad723..2553cb502 100644
+--- a/frontend/src/modules/gaeb-exchange/data/gaebExport.ts
++++ b/frontend/src/modules/gaeb-exchange/data/gaebExport.ts
+@@ -483,7 +483,7 @@ export function generateGAEBXML(options: GAEBExportOptions): GAEBExportResult {
+   lines.push(`${indent(2)}<VersMinor>3</VersMinor>`);
+   lines.push(`${indent(2)}<VersDate>2013-02</VersDate>`);
+   lines.push(`${indent(2)}<Date>${new Date().toISOString().split('T')[0]}</Date>`);
+-  lines.push(`${indent(2)}<ProgSystem>OpenConstructionERP</ProgSystem>`);
++  lines.push(`${indent(2)}<ProgSystem>KGF-Construction</ProgSystem>`);
+   lines.push(`${indent(2)}<ProgSystemVers>1.0</ProgSystemVers>`);
+   lines.push(`${indent(1)}</GAEBInfo>`);
+ 
+diff --git a/frontend/src/shared/lib/api.ts b/frontend/src/shared/lib/api.ts
+index 96a62b9e3..6b96bf739 100644
+--- a/frontend/src/shared/lib/api.ts
++++ b/frontend/src/shared/lib/api.ts
+@@ -476,13 +476,21 @@ function forceLogoutRedirect(path: string, statusText: string, everywhere = fals
+   // Only a refresh token the server refused ends the session for every tab.
+   // Any other 401 (one endpoint refusing a fresh token, a stray auth call)
+   // is this tab's problem, and the others carry on.
+-  if (everywhere) useAuthStore.getState().logout();
++  // K Garden: a refused session most often means K Garden signed the person out (back-channel), so the
++  // Keycloak session is already over: straight back to /login?next=..., not through Keycloak's sign-out page.
++  if (everywhere) useAuthStore.getState().logout({ endKeycloak: false });
+   else useAuthStore.getState().logoutThisTab();
+   if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
+-    window.location.href = '/login';
++    window.location.href = loginUrlForHere();
+   }
+ }
+ 
++/** K Garden: /login remembering this page (?next=), so signing in again comes back here, not the dashboard. */
++export function loginUrlForHere(): string {
++  const here = window.location.pathname + window.location.search;
++  return here && here !== '/' ? `/login?next=${encodeURIComponent(here)}` : '/login';
++}
++
+ /**
+  * Core fetch wrapper.
+  *
+diff --git a/frontend/src/shared/ui/UpdateChecker.tsx b/frontend/src/shared/ui/UpdateChecker.tsx
+index 298dbaa10..ce98f02b9 100644
+--- a/frontend/src/shared/ui/UpdateChecker.tsx
++++ b/frontend/src/shared/ui/UpdateChecker.tsx
+@@ -47,6 +47,7 @@ import { copyToClipboard } from '@/shared/lib/browser';
+ import { isTauri, openExternalUrl, openInNewTab } from '@/shared/lib/desktop';
+ import { getIntlLocale } from '@/shared/lib/formatters';
+ import { compareVersions, parseVersion } from '@/shared/lib/version';
++import { SHOW_UPSTREAM_EXTRAS } from '@/app/thai/flags';
+ 
+ /* ── One-click upgrade — starts `pip install --upgrade` server-side ───
+  *
+@@ -198,7 +199,8 @@ const NOTES_CAP = 500;
+  * update notice off for a deployment that does not want one - a demo, a
+  * recording, a managed install upgraded by its own pipeline.
+  */
+-const UPDATE_CHECK_DISABLED = Boolean(import.meta.env.VITE_DISABLE_UPDATE_CHECK);
++// K Garden edition: this is a modified build, so the upstream release notice (and its link to their GitHub) is off.
++const UPDATE_CHECK_DISABLED = Boolean(import.meta.env.VITE_DISABLE_UPDATE_CHECK) || !SHOW_UPSTREAM_EXTRAS;
+ 
+ /** The answer from ``GET /api/system/version-check``.
+  *
+diff --git a/frontend/src/stores/useAuthStore.ts b/frontend/src/stores/useAuthStore.ts
+index 6a54f0639..528c50fac 100644
+--- a/frontend/src/stores/useAuthStore.ts
++++ b/frontend/src/stores/useAuthStore.ts
+@@ -50,16 +50,16 @@ function decodeTokenPayload(token: string | null): Record<string, unknown> | nul
+   }
+ }
+ 
+-/**
+- * Whether this sign-in still runs on a password an admin chose (a new
+- * account, an IT reset). The server refuses everything but the password
+- * change until the person picks their own; this claim lets the app send them
+- * straight to that screen.
+- */
+-export function tokenRequiresPasswordChange(token: string | null): boolean {
+-  return decodeTokenPayload(token)?.pwd_change === true;
+-}
+-
++/**
++ * Whether this sign-in still runs on a password an admin chose (a new
++ * account, an IT reset). The server refuses everything but the password
++ * change until the person picks their own; this claim lets the app send them
++ * straight to that screen.
++ */
++export function tokenRequiresPasswordChange(token: string | null): boolean {
++  return decodeTokenPayload(token)?.pwd_change === true;
++}
++
+ /**
+  * Outcome of a refresh attempt. `rejected` means the server refused the
+  * refresh token (expired, revoked, password changed, account deactivated) and
+@@ -118,7 +118,8 @@ interface AuthState {
+    * the session on the server. For a deliberate sign-out, or a refresh token
+    * the server refused.
+    */
+-  logout: () => void;
++  /** `endKeycloak: false`: the K Garden session is already over (the server refused this sign-in), skip its sign-out page. */
++  logout: (opts?: { endKeycloak?: boolean }) => void;
+   /**
+    * Drop the session in this tab only. For a 401 that is not a verdict on the
+    * session as a whole: the other tabs keep working, and a reload of this one
+@@ -151,6 +152,8 @@ interface AuthState {
+ }
+ 
+ const KEY_ACCESS = 'oe_access_token';
++/** K Garden: where the OIDC sign-out (end_session + id_token) is kept for logout(). */
++export const OIDC_LOGOUT_KEY = 'oe_oidc_logout';
+ const KEY_REFRESH = 'oe_refresh_token';
+ const KEY_REMEMBER = 'oe_remember';
+ const KEY_EMAIL = 'oe_user_email';
+@@ -532,7 +535,7 @@ export function createAuthStore(env: AuthTabEnv) {
+         void get().syncRoleFromServer();
+       },
+ 
+-      logout: () => {
++      logout: (opts?: { endKeycloak?: boolean }) => {
+         // End the session on the server too, so a refresh token left in any
+         // copy of storage is worth nothing. Best effort: signing out locally
+         // must not wait on, or fail with, the network.
+@@ -560,6 +563,22 @@ export function createAuthStore(env: AuthTabEnv) {
+         local.removeItem(KEY_COMPANY_TYPE);
+         clearSession();
+         env.channel?.post({ type: 'logout' });
++        // K Garden: also end the K Garden (Keycloak) session, so the next person on this device has
++        // to sign in, and come back to the login page.
++        let oidc: { end?: string; id_token?: string } | null = null;
++        try {
++          oidc = JSON.parse(local.getItem(OIDC_LOGOUT_KEY) || 'null');
++        } catch {
++          oidc = null;
++        }
++        local.removeItem(OIDC_LOGOUT_KEY);
++        if (opts?.endKeycloak !== false && oidc?.end && oidc.id_token && typeof window !== 'undefined') {
++          const params = new URLSearchParams({
++            id_token_hint: oidc.id_token,
++            post_logout_redirect_uri: `${window.location.origin}/login`,
++          });
++          window.location.assign(`${oidc.end}?${params}`);
++        }
+       },
+ 
+       logoutThisTab: () => clearSession(),
+@@ -762,6 +781,10 @@ export const useAuthStore = createAuthStore({
+   fetch: (input, init) => fetch(input, init),
+   reload: () => window.location.reload(),
+   goToLogin: () => {
+-    if (!window.location.pathname.includes('/login')) window.location.href = '/login';
++    if (!window.location.pathname.includes('/login')) {
++      // K Garden: keep the page (?next=) so signing in again comes back to it
++      const here = window.location.pathname + window.location.search;
++      window.location.href = here && here !== '/' ? `/login?next=${encodeURIComponent(here)}` : '/login';
++    }
+   },
+ });
