@@ -106,6 +106,28 @@ def floor(order_no, target, good, scrap, tablet=False):
         j("POST", f"/api/v1/work-orders/{wid}/scrap-entries", {"quantity": scrap, "scrap_reason_id": reasons[0]["id"], "batch_step_id": steps[-1]["id"]})
 
 
+def late_scrap(order_no, qty):
+    """Scrap reported on the order (no step) after its batch was finished (OpenMES patch 0009 takes it off)."""
+    for _ in range(10):
+        st, _, raw = call(browser(), OM + "/api/auth/login", headers={"Accept": "application/json"},
+                          json_body={"username": "admin", "password": os.environ["OPENMES_ADMIN_PASSWORD"]})
+        if st != 429:
+            break
+        time.sleep(10)
+    h = {"Authorization": f"Bearer {json.loads(raw)['data']['token']}", "Accept": "application/json"}
+    wid = om_order(order_no)["id"]
+    reasons = json.loads(call(browser(), OM + "/api/v1/scrap-reasons", headers=h)[2])
+    reasons = reasons.get("data", reasons)
+    st, _, raw = call(browser(), OM + f"/api/v1/work-orders/{wid}/scrap-entries", headers=h, method="POST",
+                      json_body={"quantity": qty, "scrap_reason_id": reasons[0]["id"]})
+    return st
+
+
+def om_order(order_no):
+    k = {"X-Api-Key": os.environ["OPENMES_API_KEY"], "Accept": "application/json"}
+    return json.loads(call(browser(), OM + f"/api/v1/erp/work-orders/{urllib.parse.quote(order_no, safe='')}?by=order_no", headers=k)[2])["data"]
+
+
 def on_hand(ob):
     st, d = ob.call("GET", "/api/generic/productAvailability?max=2000")
     dep = ob.depot_id(DEPOT)
@@ -187,6 +209,45 @@ R.check("tablet: OpenBoxes -6 pipes, -3 plates (the scrapped post used them), +2
 mirror()
 w3 = erp("GET", f"/api/resource/Work%20Order/{urllib.parse.quote(wo3)}")[1]["data"]
 R.check("tablet: the ERPNext Work Order shows 2 produced", w3["produced_qty"] == 2, (w3["produced_qty"], w3["status"]))
+
+# 2d. scrap reported after the batch was finished and already in ERPNext: 1 of the 2 good posts -> written off
+st = late_scrap(wo3, 1)
+R.check("late scrap: OpenMES takes it off what the order made (2 -> 1)", st == 201 and float(om_order(wo3).get("produced_qty") or 0) == 1,
+        (st, om_order(wo3).get("produced_qty")))
+before = on_hand(ob)
+bridge("results")
+after = on_hand(ob)
+R.check("late scrap: OpenBoxes writes 1 post off, materials untouched",
+        (before["RM-PIPE"] - after["RM-PIPE"], before["RM-PLATE"] - after["RM-PLATE"], after["FG-POST"] - before["FG-POST"]) == (0, 0, -1), f"{before} -> {after}")
+bridge("results")
+os.environ["OPENMES_BRIDGE_STATE"] = str(lost)
+bridge("results")
+os.environ["OPENMES_BRIDGE_STATE"] = real_state
+lost.unlink(missing_ok=True)
+R.check("late scrap: more runs, with or without state, write nothing off again", on_hand(ob) == after, on_hand(ob))
+mirror()
+mirror()
+ref = f"openmes-{wo3}-p1r1-scrap"
+st, r = erp("GET", "/api/resource/Stock%20Entry?" + urllib.parse.urlencode({
+    "filters": json.dumps([["remarks", "like", f"%{ref}%"], ["docstatus", "=", 1]]), "fields": json.dumps(["name", "stock_entry_type"])}))
+rows = r.get("data", []) if isinstance(r, dict) else []
+R.check("late scrap: ERPNext gets exactly one Material Issue of the post", len(rows) == 1 and rows[0]["stock_entry_type"] == "Material Issue", rows)
+w3 = erp("GET", f"/api/resource/Work%20Order/{urllib.parse.quote(wo3)}")[1]["data"]
+R.check("late scrap: the ERPNext Work Order keeps its submitted Manufacture (2 produced)", w3["produced_qty"] == 2, (w3["produced_qty"], w3["status"]))
+
+# 2e. scrap reported after the batch was finished but before the bridge ran: stock only ever sees the good post
+wo4 = work_order(2)
+bridge("orders")
+ob.change(ob.depot_id(DEPOT), "RECEIPT", f"test-opening-{RUN}-late", [{"productId": ob.product_id("RM-PIPE"), "quantity": 4},
+                                                                    {"productId": ob.product_id("RM-PLATE"), "quantity": 2}], mb.iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)))
+before = on_hand(ob)
+floor(wo4, 2, 2, 0)
+st = late_scrap(wo4, 1)
+R.check("late scrap before the bridge: OpenMES counts 1 made", st == 201 and float(om_order(wo4).get("produced_qty") or 0) == 1, om_order(wo4).get("produced_qty"))
+bridge("results")
+after = on_hand(ob)
+R.check("late scrap before the bridge: OpenBoxes -4 pipes, -2 plates, +1 post",
+        (before["RM-PIPE"] - after["RM-PIPE"], before["RM-PLATE"] - after["RM-PLATE"], after["FG-POST"] - before["FG-POST"]) == (4, 2, 1), f"{before} -> {after}")
 
 # 3. shortage: a second order uses more than is on hand -> refused, nothing half-posted, retried later
 wo2 = work_order(50)

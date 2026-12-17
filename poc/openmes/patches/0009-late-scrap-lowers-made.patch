@@ -1,0 +1,63 @@
+diff --git a/backend/app/Models/ScrapEntry.php b/backend/app/Models/ScrapEntry.php
+index 9d3bd70..0d33a62 100644
+--- a/backend/app/Models/ScrapEntry.php
++++ b/backend/app/Models/ScrapEntry.php
+@@ -21,6 +21,12 @@ protected static function booted(): void
+                 $entry->document_no = \App\Support\DocumentNumber::next('scrap', \App\Support\DocumentNumber::currentTenant() ?? (\App\Models\WorkOrder::withoutGlobalScopes()->whereKey($entry->work_order_id)->value('tenant_id')));
+             }
+         });
++        // K Garden 0009: scrap reported when no batch of the order is open lowers its last finished batch.
++        static::created(function (self $entry): void {
++            if ($entry->batch_step_id === null) {
++                app(\App\Services\WorkOrder\BatchService::class)->settleLateScrap($entry);
++            }
++        });
+     }
+ 
+     protected $fillable = [
+diff --git a/backend/app/Services/WorkOrder/BatchService.php b/backend/app/Services/WorkOrder/BatchService.php
+index c32784d..6cfcf74 100644
+--- a/backend/app/Services/WorkOrder/BatchService.php
++++ b/backend/app/Services/WorkOrder/BatchService.php
+@@ -645,6 +645,41 @@ private function goodQtyAfterScrap(Batch $batch, BatchStep $step): float
+         return max(0.0, round((float) $batch->target_qty - $scrap, 2));
+     }
+ 
++    /**
++     * K Garden 0009: scrap reported on an order (no step) while none of its batches is open - after the last
++     * batch was finished, or between batches - is taken off the good quantity of its last finished batch and
++     * of the order. Before, nothing claimed it (0008 counts only scrap reported while a batch ran), so the
++     * scrapped piece stayed in stock as a good one. Bound to that batch's last step: the scrap entry can then
++     * no longer be changed or deleted, so the count cannot be left lowered by an entry that is gone.
++     * An open batch claims the entry itself when it finishes (0008). Not in transfer flow, where a batch
++     * produced what left its last step.
++     */
++    public function settleLateScrap(ScrapEntry $entry): void
++    {
++        if ($entry->batch_step_id !== null || ProductionFlow::isTransfer()) {
++            return;
++        }
++        DB::transaction(function () use ($entry) {
++            $workOrder = WorkOrder::whereKey($entry->work_order_id)->lockForUpdate()->first();
++            if (! $workOrder) {
++                return;
++            }
++            $batches = Batch::where('work_order_id', $workOrder->id);
++            if ((clone $batches)->whereNotIn('status', [Batch::STATUS_DONE, Batch::STATUS_CANCELLED])->exists()) {
++                return;
++            }
++            $batch = (clone $batches)->where('status', Batch::STATUS_DONE)
++                ->orderByDesc('completed_at')->orderByDesc('id')->lockForUpdate()->first();
++            $step = $batch?->lastEffectiveStep();
++            if (! $step) {
++                return;
++            }
++            ScrapEntry::whereKey($entry->id)->update(['batch_step_id' => $step->id]);
++            $batch->update(['produced_qty' => max(0.0, round((float) $batch->produced_qty - (float) $entry->quantity, 2))]);
++            $workOrder->update(['produced_qty' => (clone $batches)->where('status', Batch::STATUS_DONE)->sum('produced_qty')]);
++        });
++    }
++
+     /**
+      * Update batch status based on steps.
+      */

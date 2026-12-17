@@ -17,6 +17,9 @@ OpenBoxes itself (transactions referenced openmes-<order>-...), so a lost state 
                         so the goods carry the material cost (scrap included);
                         no materials -> RECEIPT <ref>-only (a plain Material Receipt);
   * materials used but no more good units (scrap) -> CONSUMPTION openmes-<order>-u<digest>-scrap (Material Issue).
+  * fewer good units (scrap reported after the batch was finished, OpenMES patch 0009) -> CONSUMPTION of the
+                        finished goods openmes-<order>-p<total good>r<total written off>-scrap (Material Issue);
+                        later receipts carry r<total written off> too, so no reference comes back.
 
 Settings (environment):
   ERPNEXT_URL, ERPNEXT_API_KEY, ERPNEXT_API_SECRET, ERPNEXT_COMPANY
@@ -316,12 +319,26 @@ def orders(erp, mes, state):
         d = mes.report("work orders", mes.call("POST", "/work-orders/import", {"strategy": "update_or_create", "orders": rows})[1])
         log.info("work orders: %d open in ERPNext, %s new, %s updated, %s errors", len(rows), d.get("imported"), d.get("updated"),
                  len(d.get("errors", [])))
-    # stopped / closed / cancelled in ERPNext -> cancelled in OpenMES (a DONE or CANCELLED order is left as it is)
-    for w in erp.list("Work Order", ["name", "status", "docstatus"], [["status", "in", ["Stopped", "Closed", "Cancelled"]],
-                                                                      ["modified", ">", iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30))]]):
-        st, r = mes.call("POST", f"/work-orders/{urllib.parse.quote(w['name'], safe='')}/cancel?by=order_no", {}, ok=(200, 404, 409, 422))
+    # stopped / closed / cancelled in ERPNext -> cancelled in OpenMES (a DONE or CANCELLED order is left as it is).
+    # Each is sent once (state "ended": order -> ERPNext status sent): OpenMES allows 30 order calls a minute, and
+    # sending every order ended in 30 days each round ran into that, which stopped the whole round (results too).
+    sent = state.data.setdefault("ended", {})
+    ended = erp.list("Work Order", ["name", "status", "docstatus"], [["status", "in", ["Stopped", "Closed", "Cancelled"]],
+                                                                     ["modified", ">", iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30))]])
+    for w in ended:
+        if sent.get(w["name"]) == w["status"]:
+            continue
+        st, r = mes.call("POST", f"/work-orders/{urllib.parse.quote(w['name'], safe='')}/cancel?by=order_no", {}, ok=(200, 404, 409, 422, 429))
+        if st == 429:
+            log.info("OpenMES busy (too many calls): the other ended Work Orders are sent next round")
+            break
+        sent[w["name"]] = w["status"]
         if st == 200:
             log.info("work order %s cancelled in OpenMES (ERPNext: %s)", w["name"], w["status"])
+    else:
+        names = {w["name"] for w in ended}
+        for no in [n for n in sent if n not in names]:
+            sent.pop(no)   # older than 30 days: no longer listed
 
 
 def close_finished(erp, state):
@@ -422,25 +439,32 @@ def settle(o, ob):
     have_in, have_used = ob.posted(prefix)
     fg_factor = ob.factor(code)
     fg_total = ob_qty(made * fg_factor, "pcs")
-    d_made = fg_total - have_in.get(code, 0)
+    taken_back = have_used.get(code, 0)   # good units written off later (scrap reported after Done)
+    d_made = fg_total - (have_in.get(code, 0) - taken_back)
     d_used = {}
     for m, (q, u) in used.items():
         d = ob_qty(q, u) - have_used.get(m, 0)
         if d > 0:
             d_used[m] = d
-    if d_made < 0:
-        raise RuntimeError(f"OpenBoxes holds more {code} for {no} than OpenMES reports ({have_in.get(code)} > {made}); check by hand")
     when = iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=30))
     entries = lambda d: [{"productId": pid_or_fail(ob, c), "quantity": q} for c, q in sorted(d.items())]
+    # after a write-off the receipt references carry how much was written off (r<n>): openmes-<order>-p<n>
+    # alone could come back (3 made, 1 written off, 1 more made = 3 again) and pair with the old -use
+    rev = f"r{taken_back}" if taken_back else ""
     n = 0
+    if d_made < 0:   # OpenMES lowered the good quantity (scrap reported after Done): write the goods off
+        ref = f"openmes-{no}-p{fg_total}r{taken_back - d_made}-scrap"
+        ob.change(depot_id, "CONSUMPTION", ref, entries({code: -d_made}), when)
+        log.info("order %s: %s %s written off, scrapped after it was made, at %s (%s)", no, -d_made, code, depot, ref)
+        n = 1
     if d_made > 0:
-        ref = f"openmes-{no}-p{fg_total}"
+        ref = f"openmes-{no}-p{fg_total}{rev}"
         if d_used:   # materials first: the ERPNext mirror needs both halves of the Manufacture
             ob.change(depot_id, "CONSUMPTION", ref + "-use", entries(d_used), when)
         ob.change(depot_id, "RECEIPT", ref if d_used else ref + "-only", entries({code: d_made}), when)
         log.info("order %s: +%s %s%s at %s (%s)", no, d_made, code, " with materials " + ", ".join(f"{q} {m}" for m, q in sorted(d_used.items())) if d_used else "", depot, ref)
         n = 1
-    elif d_used:   # materials used, no more good units: scrap
+    elif d_used:   # materials used, no more good units: scrap (also with a write-off: the goods are not made)
         digest = hashlib.sha1(json.dumps(sorted((m, ob_qty(q, u)) for m, (q, u) in used.items())).encode()).hexdigest()[:10]
         ref = f"openmes-{no}-u{digest}-scrap"
         ob.change(depot_id, "CONSUMPTION", ref, entries(d_used), when)
