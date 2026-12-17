@@ -1,0 +1,14 @@
+diff --git a/backend/resources/js/Pages/operator/WorkOrderDetail.jsx b/backend/resources/js/Pages/operator/WorkOrderDetail.jsx
+index 9f2669a..3d4723e 100644
+--- a/backend/resources/js/Pages/operator/WorkOrderDetail.jsx
++++ b/backend/resources/js/Pages/operator/WorkOrderDetail.jsx
+@@ -2309,7 +2309,8 @@ export default function WorkOrderDetail() {
+     const canCreateBatch = !['DONE', 'CANCELLED', 'BLOCKED'].includes(workOrder.status);
+     const canReportIssue = !['DONE', 'CANCELLED'].includes(workOrder.status);
+     const hasStepLedger = flowMode === 'transfer' && ((workOrder.process_snapshot?.steps?.length ?? 0) > 0 || workOrder.batches?.some((batch) => batch.steps?.length));
+-    const canReportScrap = !hasStepLedger && scrapReasons.length > 0 && !['DONE', 'CANCELLED'].includes(workOrder.status);
++    // K Garden 0009: scrap found after Done is reported too (it comes off the last batch's good quantity)
++    const canReportScrap = !hasStepLedger && scrapReasons.length > 0 && workOrder.status !== 'CANCELLED';
+ 
+     const scrapEntries = workOrder.scrap_entries ?? [];
+     const totalScrap = scrapEntries.reduce((sum, e) => sum + Number(e.quantity ?? 0), 0);
