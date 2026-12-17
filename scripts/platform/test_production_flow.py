@@ -103,7 +103,8 @@ def floor(order_no, target, good, scrap, tablet=False):
     if scrap:
         reasons = j("GET", "/api/v1/scrap-reasons")
         reasons = reasons.get("data", reasons)
-        j("POST", f"/api/v1/work-orders/{wid}/scrap-entries", {"quantity": scrap, "scrap_reason_id": reasons[0]["id"], "batch_step_id": steps[-1]["id"]})
+        # as the operator screen does: on the order, no step (the good quantity entered already left it out)
+        j("POST", f"/api/v1/work-orders/{wid}/scrap-entries", {"quantity": scrap, "scrap_reason_id": reasons[0]["id"]})
 
 
 def late_scrap(order_no, qty):
@@ -147,6 +148,8 @@ ob.change(ob.depot_id(DEPOT), "RECEIPT", f"test-opening-{RUN}", [{"productId": o
                                                                {"productId": ob.product_id("RM-PLATE"), "quantity": 4}], mb.iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)))
 before = on_hand(ob)
 floor(wo, 4, 3, 1)
+R.check("3 good entered, then 1 scrap reported: OpenMES keeps 3 made (not taken off twice)",
+        float(om_order(wo).get("produced_qty") or 0) == 3, om_order(wo).get("produced_qty"))
 out = bridge("results")
 after = on_hand(ob)
 R.check("results: OpenBoxes -8 pipes, -4 plates, +3 posts", (before["RM-PIPE"] - after["RM-PIPE"], before["RM-PLATE"] - after["RM-PLATE"],

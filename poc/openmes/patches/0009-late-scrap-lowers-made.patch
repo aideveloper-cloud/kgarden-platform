@@ -16,10 +16,10 @@ index 9d3bd70..0d33a62 100644
  
      protected $fillable = [
 diff --git a/backend/app/Services/WorkOrder/BatchService.php b/backend/app/Services/WorkOrder/BatchService.php
-index c32784d..6cfcf74 100644
+index c32784d..30729cb 100644
 --- a/backend/app/Services/WorkOrder/BatchService.php
 +++ b/backend/app/Services/WorkOrder/BatchService.php
-@@ -645,6 +645,41 @@ private function goodQtyAfterScrap(Batch $batch, BatchStep $step): float
+@@ -645,6 +645,48 @@ private function goodQtyAfterScrap(Batch $batch, BatchStep $step): float
          return max(0.0, round((float) $batch->target_qty - $scrap, 2));
      }
  
@@ -29,8 +29,9 @@ index c32784d..6cfcf74 100644
 +     * of the order. Before, nothing claimed it (0008 counts only scrap reported while a batch ran), so the
 +     * scrapped piece stayed in stock as a good one. Bound to that batch's last step: the scrap entry can then
 +     * no longer be changed or deleted, so the count cannot be left lowered by an entry that is gone.
-+     * An open batch claims the entry itself when it finishes (0008). Not in transfer flow, where a batch
-+     * produced what left its last step.
++     * An open batch claims the entry itself when it finishes (0008). Only when the batch's count was implied
++     * (its target less its scrap): a good quantity the operator entered already left scrap out. Not in
++     * transfer flow, where a batch produced what left its last step.
 +     */
 +    public function settleLateScrap(ScrapEntry $entry): void
 +    {
@@ -50,6 +51,12 @@ index c32784d..6cfcf74 100644
 +                ->orderByDesc('completed_at')->orderByDesc('id')->lockForUpdate()->first();
 +            $step = $batch?->lastEffectiveStep();
 +            if (! $step) {
++                return;
++            }
++            // Only a count that was implied (target less its scrap, 0008 / a full batch): a good quantity the
++            // operator entered (3 of 4) already left the scrapped piece out, so the late report changes nothing.
++            $bound = (float) ScrapEntry::whereIn('batch_step_id', $batch->steps()->pluck('id'))->sum('quantity');
++            if (abs((float) $batch->produced_qty - max(0.0, (float) $batch->target_qty - $bound)) > 0.005) {
 +                return;
 +            }
 +            ScrapEntry::whereKey($entry->id)->update(['batch_step_id' => $step->id]);

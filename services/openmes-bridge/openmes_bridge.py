@@ -328,13 +328,19 @@ def orders(erp, mes, state):
     for w in ended:
         if sent.get(w["name"]) == w["status"]:
             continue
-        st, r = mes.call("POST", f"/work-orders/{urllib.parse.quote(w['name'], safe='')}/cancel?by=order_no", {}, ok=(200, 404, 409, 422, 429))
+        st, r = mes.call("POST", f"/work-orders/{urllib.parse.quote(w['name'], safe='')}/cancel?by=order_no", {},
+                         ok=(200, 202, 404, 409, 422, 429))
         if st == 429:
             log.info("OpenMES busy (too many calls): the other ended Work Orders are sent next round")
             break
-        sent[w["name"]] = w["status"]
+        # 200 cancelled, 202 in production: a change request waits for a manager, 404 not in OpenMES,
+        # 409 already DONE / CANCELLED: settled. Anything else (refused for now) is tried again next round.
+        if st in (200, 202, 404) or (st == 409 and isinstance(r, dict) and r.get("status") in ("DONE", "CANCELLED")):
+            sent[w["name"]] = w["status"]
         if st == 200:
             log.info("work order %s cancelled in OpenMES (ERPNext: %s)", w["name"], w["status"])
+        elif st == 202:
+            log.info("work order %s is in production in OpenMES: cancellation waits for a manager (ERPNext: %s)", w["name"], w["status"])
     else:
         names = {w["name"] for w in ended}
         for no in [n for n in sent if n not in names]:
