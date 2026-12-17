@@ -52,6 +52,22 @@ def work_order(qty):
     return r["data"]["name"]
 
 
+def finish(order_no):
+    """The supervisor completes the order (DONE) as it stands."""
+    for _ in range(10):
+        st, _, raw = call(browser(), OM + "/api/auth/login", headers={"Accept": "application/json"},
+                          json_body={"username": "admin", "password": os.environ["OPENMES_ADMIN_PASSWORD"]})
+        if st != 429:
+            break
+        time.sleep(10)
+    h = {"Authorization": f"Bearer {json.loads(raw)['data']['token']}", "Accept": "application/json"}
+    k = {"X-Api-Key": os.environ["OPENMES_API_KEY"], "Accept": "application/json"}
+    wid = json.loads(call(browser(), OM + f"/api/v1/erp/work-orders/{urllib.parse.quote(order_no, safe='')}?by=order_no", headers=k)[2])["data"]["id"]
+    # the order waits between batches (its batch ended 3 of 4); K Garden patch 0007 lets it be completed as it stands
+    st, _, raw = call(browser(), OM + f"/api/v1/work-orders/{wid}/complete", headers=h, method="POST", json_body={})
+    return st, raw[:200]
+
+
 def floor(order_no, target, good, scrap):
     """The operator's tablet: accept, one batch, complete its steps, report scrap (admin token stands in)."""
     for _ in range(10):   # OpenMES throttles sign-ins per address (shared with the other tests): wait it out
@@ -128,6 +144,20 @@ if rows:
 mirror()
 st, r = erp("GET", "/api/resource/Stock%20Entry?" + urllib.parse.urlencode({"filters": json.dumps([["remarks", "like", f"%{ref}%"]])}))
 R.check("mirroring again adds nothing", len(r.get("data", [])) == len(rows), r)
+
+# 2b. the ERPNext Work Order follows: the Manufacture is linked, the order shows what was made
+wo_doc = lambda: erp("GET", f"/api/resource/Work%20Order/{urllib.parse.quote(wo)}")[1]["data"]
+if rows:
+    linked = erp("GET", f"/api/resource/Stock%20Entry/{rows[0]['name']}")[1]["data"].get("work_order")
+    R.check("the Manufacture is linked to its Work Order", linked == wo, linked)
+w = wo_doc()
+R.check("ERPNext Work Order: 3 of 4 produced, In Process", w["produced_qty"] == 3 and w["status"] == "In Process", (w["produced_qty"], w["status"]))
+bridge("results")
+R.check("not finished in OpenMES yet: the Work Order stays open", wo_doc()["status"] == "In Process", wo_doc()["status"])
+st, msg = finish(wo)   # the supervisor completes the order with 3 of 4 made
+R.check("OpenMES: the order is completed (DONE)", st in (200, 201), (st, msg))
+out = bridge("results")
+R.check("finished in OpenMES (3 of 4): the ERPNext Work Order is closed", wo_doc()["status"] == "Closed", (wo_doc()["status"], out[-200:]))
 
 # 3. shortage: a second order uses more than is on hand -> refused, nothing half-posted, retried later
 wo2 = work_order(50)

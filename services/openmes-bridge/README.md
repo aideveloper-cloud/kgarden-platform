@@ -52,7 +52,9 @@ Settings: `ERPNEXT_URL`, `ERPNEXT_API_KEY`, `ERPNEXT_API_SECRET`; `OPENMES_URL`,
 
 ## Open
 
-* The ERPNext Work Order is not updated by the Manufacture (it is not linked), so it stays `Not Started`;
-  closing it from OpenMES `DONE` (or linking the Manufacture) is next. kgarden's Work Order rule (backflush from
-  WIP, from the production-pos design) does not apply to these unlinked entries.
-* Where the bridge runs in production, and the OpenMES installation currency (THB).
+* Done 2026-12-01: the ERPNext Work Order follows. openboxes-bridge links each Manufacture to its Work Order
+  (produced qty, In Process / Completed) when it is open, makes that item and stays within plan; `results` notes
+  orders OpenMES finished (state `closing`) and closes their ERPNext Work Order (`close_work_order`, Closed) once
+  ERPNext holds what was made - an order finished short of plan. Linked entries keep the materials OpenMES reported
+  (not the BOM), from the line's warehouse.
+* Runs every minute through services/scheduler (launchd); currency THB set 2026-12-01.

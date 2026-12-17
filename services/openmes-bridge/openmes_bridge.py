@@ -6,6 +6,7 @@ OpenBoxes owns stock; services/openboxes-bridge mirrors OpenBoxes into ERPNext.
 
   python3 openmes_bridge.py masterdata   ERPNext items + default BOMs -> OpenMES products / materials / recipes
   python3 openmes_bridge.py orders       open ERPNext Work Orders -> OpenMES; stopped / cancelled ones cancelled
+                                         (results also closes ERPNext Work Orders OpenMES finished, see close_finished)
   python3 openmes_bridge.py results      what OpenMES made and used -> OpenBoxes (consumption + receipt)
   python3 openmes_bridge.py once | run   all three, once / every OPENMES_BRIDGE_INTERVAL_SECS
 
@@ -86,7 +87,7 @@ def http_json(method, url, body=None, headers=None, opener=None, timeout=60):
         return st, raw.decode("utf-8", "replace")[:300]
 
 
-# ---------------------------------------------------------------- ERPNext (read only)
+# ---------------------------------------------------------------- ERPNext (reads; closes finished Work Orders)
 
 class Erp:
     def __init__(self):
@@ -99,6 +100,12 @@ class Erp:
         if st != 200:
             raise RuntimeError(f"ERPNext {doctype}: {st} {str(r)[:200]}")
         return r["data"]
+
+    def call(self, method, args):
+        st, r = http_json("POST", f"{self.base}/api/method/{method}", args, headers=self.h)
+        if st != 200:
+            raise RuntimeError(f"ERPNext {method}: {st} {str(r)[:200]}")
+        return r.get("message") if isinstance(r, dict) else r
 
     def doc(self, doctype, name):
         st, r = http_json("GET", f"{self.base}/api/resource/{urllib.parse.quote(doctype)}/{urllib.parse.quote(name, safe='')}", headers=self.h)
@@ -317,6 +324,36 @@ def orders(erp, mes, state):
             log.info("work order %s cancelled in OpenMES (ERPNext: %s)", w["name"], w["status"])
 
 
+def close_finished(erp, state):
+    """OpenMES finished an order (DONE) -> close the open ERPNext Work Order once ERPNext holds what was made.
+
+    `results` notes every finished order it reads (state "closing": order -> quantity made); only those are
+    looked at, so this costs one ERPNext read per finished order, nothing per open one. A Work Order made to
+    plan completes by itself (its Manufacture entries are linked, see openboxes-bridge); one finished short of
+    plan stays open in ERPNext until closed here. It waits while production is still on its way (OpenMES ->
+    OpenBoxes -> ERPNext). Made over plan: its entries are not linked (ERPNext refuses more than planned), so
+    it is closed straight away."""
+    closed = 0
+    closing = state.data.setdefault("closing", {})
+    for no, made in list(closing.items()):
+        try:
+            w = erp.doc("Work Order", no)
+        except RuntimeError:
+            closing.pop(no)   # not an ERPNext Work Order (any more)
+            continue
+        if w.get("docstatus") != 1 or w.get("status") not in ("Not Started", "In Process"):
+            closing.pop(no)   # completed by its linked entries, or closed / stopped by a person
+            continue
+        planned, have = float(w.get("qty") or 0), float(w.get("produced_qty") or 0)
+        if made <= planned and have + 1e-9 < made:
+            continue          # production still on its way to ERPNext
+        erp.call("erpnext.manufacturing.doctype.work_order.work_order.close_work_order", {"work_order": no, "status": "Closed"})
+        log.info("Work Order %s closed: finished in OpenMES (%s made of %s; ERPNext has %s)", no, made, planned, have)
+        closing.pop(no)
+        closed += 1
+    return closed
+
+
 # ---------------------------------------------------------------- results -> OpenBoxes
 
 def depot_of(order):
@@ -342,6 +379,8 @@ def results(mes, ob, state):
             if state.once(f"notfromerp:{no}"):
                 log.info("order %s did not come from ERPNext (no fg_warehouse); its stock is not posted", no)
             continue
+        if o.get("status") == "DONE":   # finished: close the ERPNext Work Order once its production is there
+            state.data.setdefault("closing", {})[no] = float(o.get("produced_qty") or 0)
         f = state.data["failed"].get(no)
         if f and f.get("next", "") > iso(started):
             waiting += 1
@@ -435,6 +474,9 @@ def main():
         if cmd in ("results", "once", "run"):
             p, w = results(mes, OpenBoxes(), state)
             log.info("results: %d posted, %d waiting", p, w)
+            c = close_finished(erp, state)
+            if c:
+                log.info("work orders closed: %d", c)
         state.save()
 
     if cmd == "run":

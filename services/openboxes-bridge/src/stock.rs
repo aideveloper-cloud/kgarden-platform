@@ -10,7 +10,8 @@
 //! | Product Inventory / Inventory Baseline / Inventory      | none: a count snapshot; OpenBoxes posts  |
 //! |                                                         | the difference as an Adjustment          |
 //! | OpenMES production: receipt `openmes-<order>-p<n>` + its | ONE Manufacture at the depot: materials  |
-//! | consumption `openmes-<order>-p<n>-use`                   | out, goods in, valued from the materials |
+//! | consumption `openmes-<order>-p<n>-use`                   | out, goods in, valued from the materials; |
+//! |                                                          | linked to the Work Order <order> when open |
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -333,6 +334,14 @@ fn manufacture(ctx: &mut Ctx, t: &Value, key: &str, reference: &str, depot: &str
     if fg_qty == 0.0 {
         return Ok(Result_::Skipped("no quantities".into()));
     }
+    // The ERPNext Work Order this result belongs to (`openmes-<Work Order>-p<n>`): linked, so the Work Order shows
+    // what was made (produced qty, In Process / Completed) - when it is still open, makes this item and
+    // this result stays within the planned quantity; otherwise the entry is posted on its own, as before.
+    let fg_item = rows.iter().find(|r| r["is_finished_item"] == json!(1)).and_then(|r| r["item_code"].as_str()).unwrap_or_default().to_string();
+    let work_order = match reference.strip_prefix("openmes-").and_then(|r| r.rsplit_once("-p")) {
+        Some((wo, _)) => link_work_order(ctx, wo, &fg_item, fg_qty)?,
+        None => None,
+    };
     let at = t["transactionDate"].as_str().and_then(|d| d.parse::<DateTime<Utc>>().ok()).unwrap_or_else(Utc::now)
         + Duration::hours(ctx.cfg.tz_offset_hours);
     let doc = json!({
@@ -351,8 +360,41 @@ fn manufacture(ctx: &mut Ctx, t: &Value, key: &str, reference: &str, depot: &str
         "items": rows,
         "docstatus": 1,
     });
+    let mut doc = doc;
+    if let Some(wo) = &work_order {
+        doc["work_order"] = json!(wo);
+    }
     let created = ctx.erp.insert("Stock Entry", &doc)?;
     Ok(Result_::Posted(created["name"].as_str().unwrap_or_default().to_string()))
+}
+
+/// `wo` when a Manufacture of `qty` x `item` may be linked to that ERPNext Work Order, else None (with the reason
+/// logged): submitted, Not Started / In Process, the same item, and within the planned quantity plus
+/// Manufacturing Settings' overproduction allowance (ERPNext refuses more).
+fn link_work_order(ctx: &mut Ctx, wo: &str, item: &str, qty: f64) -> Result<Option<String>> {
+    let Some(doc) = ctx.erp.get("Work Order", wo)? else {
+        info!(work_order = wo, "production not linked: no such ERPNext Work Order");
+        return Ok(None);
+    };
+    let status = doc["status"].as_str().unwrap_or_default();
+    if doc["docstatus"].as_i64() != Some(1) || !matches!(status, "Not Started" | "In Process") {
+        info!(work_order = wo, status, "production not linked: the Work Order is not open");
+        return Ok(None);
+    }
+    if doc["production_item"].as_str() != Some(item) {
+        info!(work_order = wo, item, "production not linked: the Work Order makes another item");
+        return Ok(None);
+    }
+    // the bridge's account may not read Manufacturing Settings: then no allowance (ERPNext's default)
+    let allowance = ctx.erp.get("Manufacturing Settings", "Manufacturing Settings").ok().flatten()
+        .and_then(|s| s["overproduction_percentage_for_work_order"].as_f64()).unwrap_or(0.0);
+    let planned = doc["qty"].as_f64().unwrap_or(0.0);
+    let produced = doc["produced_qty"].as_f64().unwrap_or(0.0);
+    if produced + qty > planned * (1.0 + allowance / 100.0) + 1e-9 {
+        info!(work_order = wo, planned, produced, qty, "production not linked: more than the Work Order plans");
+        return Ok(None);
+    }
+    Ok(Some(wo.to_string()))
 }
 
 /// (Stock Entry purpose, from warehouse, to warehouse)

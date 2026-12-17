@@ -6,7 +6,7 @@ runs (batches) and their steps on tablets, good / scrap with reasons, materials,
 API in the open core** (`/api/v1/erp/*`, `omk_` keys with scopes): import products, materials, BOMs,
 routings and work orders; read results with `?include=consumption,scrap,costs`; webhooks.
 
-Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg11` = patches 0001–0006; `-kg10` and older kept on ServerKG to roll back to).
+Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg12` = patches 0001–0007; `-kg11` kept on ServerKG to roll back to).
 
 ## Patches (apply to a v0.29.3 checkout, build with the upstream compose file)
 
@@ -18,6 +18,7 @@ Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg1
 | `0004-kgf-branding.patch` | K Garden look (2026-12-01): shown as **KGF-Production**. KGF logo and mark replace `logo_open_mes*.png` (same file names, so every screen picks them up), KGF favicon / app icons, manifest name, accent colour KGF orange (`--om-accent` #d97f06 light / #f5a623 dark), larger logo on the sign-in page. Screen texts that say “OpenMES” show “KGF-Production” (one rule in `lib/i18n.js`; technical names such as the `X-OpenMES-Timestamp` header stay). The sign-in refusal page and the two-factor app entry also say KGF-Production. Server setting `APP_NAME=KGF-Production` in `.env` (tab title). |
 | `0005-backchannel-logout.patch` | One sign-out for all K Garden apps: the sign-in remembers its Keycloak session (`sid`, in the cache); `POST /auth/keycloak/backchannel-logout` (no CSRF; a logout_token checked against Keycloak's keys, issuer, audience, age) deletes that OpenMES session. |
 | `0006-thai-operator-screens.patch` | More Thai (2026-12-01): every string on the operator screens (queue, workstation, SN labels, packing station), the shared tables, filters and date pickers, and the supervisor screens - 272 more, `lang/th.json` now 1097. Operator tab titles go through the translation too. |
+| `0007-complete-short-orders.patch` | An order whose batch ended short of plan (e.g. scrap: 3 of 4) waits between batches (PENDING) and could never be finished - another batch would exceed the plan and only running orders could be completed. Now an order that has produced something can be completed while it waits (API `POST /work-orders/{id}/complete` and the supervisor's Done button), so the ERPNext Work Order is closed too. The supervisor's action buttons go through the translation. |
 
 Settings (backend env): `KEYCLOAK_ISSUER` (browser address of the realm), `KEYCLOAK_INTERNAL_ISSUER` (as the
 server reaches it), `KEYCLOAK_CLIENT_ID=openmes`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_PROMPT` (default
@@ -72,6 +73,10 @@ first start, before the migrations create it).
   `tail -n +2 poc/openmes/thai-master-data.php | docker exec -i kgarden-openmes-backend php artisan tinker`.
 
 ## Open
+
+* ServerKG disk: on 2026-12-01 the Colima disk filled up (100%, image versions loaded for each deploy, 2-3 GB each): OpenMES' database and ERPNext's queue Redis could not write until old images were removed. Keep only the running and previous version of each image (`docker rmi` the rest) and watch `docker system df`.
+
+* Done 2026-12-01: currency THB (system setting `default_currency` set with tinker); ERPNext Work Orders follow OpenMES (linked Manufacture, closed when DONE); bridges run every minute (services/scheduler).
 
 * Bridges: ERPNext → OpenMES (items, BOM, work orders) and OpenMES → OpenBoxes (consumption + receipt), then
   the existing ERPNext Manufacture mirror. Installation currency THB (default PLN). The ERP read showed the

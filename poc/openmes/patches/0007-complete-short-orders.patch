@@ -1,0 +1,125 @@
+diff --git a/backend/app/Http/Controllers/Api/V1/WorkOrderController.php b/backend/app/Http/Controllers/Api/V1/WorkOrderController.php
+index 5f426df..c97f29c 100644
+--- a/backend/app/Http/Controllers/Api/V1/WorkOrderController.php
++++ b/backend/app/Http/Controllers/Api/V1/WorkOrderController.php
+@@ -201,8 +201,15 @@ public function reopen(WorkOrder $workOrder): JsonResponse
+ 
+     public function complete(WorkOrder $workOrder): JsonResponse
+     {
+-        return $this->transition($workOrder, WorkOrder::STATUS_DONE, [WorkOrder::STATUS_IN_PROGRESS],
+-            'Only IN_PROGRESS work orders can be completed.');
++        // K Garden: an order that has made something but waits between batches (a batch ended short, e.g.
++        // scrap: PENDING / ACCEPTED) is completed as it stands; otherwise it could never be finished.
++        $from = [WorkOrder::STATUS_IN_PROGRESS];
++        if ((float) $workOrder->produced_qty > 0) {
++            array_push($from, WorkOrder::STATUS_PENDING, WorkOrder::STATUS_ACCEPTED);
++        }
++
++        return $this->transition($workOrder, WorkOrder::STATUS_DONE, $from,
++            'Only IN_PROGRESS work orders, or ones that have produced something, can be completed.');
+     }
+ 
+     private function transition(WorkOrder $workOrder, string $target, array $allowedFrom, string $errorMessage): JsonResponse
+diff --git a/backend/app/Http/Controllers/Web/Supervisor/WorkOrderController.php b/backend/app/Http/Controllers/Web/Supervisor/WorkOrderController.php
+index 1d5b283..69be930 100644
+--- a/backend/app/Http/Controllers/Web/Supervisor/WorkOrderController.php
++++ b/backend/app/Http/Controllers/Web/Supervisor/WorkOrderController.php
+@@ -258,8 +258,11 @@ public function resume(ResumeWorkOrderRequest $request, WorkOrder $workOrder, Wo
+ 
+     public function complete(Request $request, WorkOrder $workOrder)
+     {
+-        if ($workOrder->status !== WorkOrder::STATUS_IN_PROGRESS) {
+-            return redirect()->back()->with('error', 'Only IN_PROGRESS work orders can be completed.');
++        // K Garden: also an order waiting between batches that has made something (see the API's complete)
++        $waitingWithOutput = in_array($workOrder->status, [WorkOrder::STATUS_PENDING, WorkOrder::STATUS_ACCEPTED], true)
++            && (float) $workOrder->produced_qty > 0;
++        if ($workOrder->status !== WorkOrder::STATUS_IN_PROGRESS && ! $waitingWithOutput) {
++            return redirect()->back()->with('error', __('Only work orders in progress, or ones that have produced something, can be completed.'));
+         }
+ 
+         $validated = $request->validate([
+diff --git a/backend/lang/th.json b/backend/lang/th.json
+index a4d3561..227b185 100644
+--- a/backend/lang/th.json
++++ b/backend/lang/th.json
+@@ -1095,5 +1095,6 @@
+     "used": "ใช้แล้ว",
+     "weight :expected g ± :tolerance g": "น้ำหนัก :expected ก. ± :tolerance ก.",
+     "— Select batch —": "— เลือกรอบผลิต —",
+-    "— Select order —": "— เลือกใบสั่ง —"
++    "— Select order —": "— เลือกใบสั่ง —",
++    "Only work orders in progress, or ones that have produced something, can be completed.": "ปิดได้เฉพาะใบสั่งผลิตที่กำลังผลิต หรือที่ผลิตได้แล้วบางส่วน"
+ }
+diff --git a/backend/resources/js/Pages/supervisor/work-orders/Show.jsx b/backend/resources/js/Pages/supervisor/work-orders/Show.jsx
+index 8e38396..01fbf31 100644
+--- a/backend/resources/js/Pages/supervisor/work-orders/Show.jsx
++++ b/backend/resources/js/Pages/supervisor/work-orders/Show.jsx
+@@ -203,7 +203,7 @@ function DoneModal({ workOrder, onClose }) {
+                     </div>
+                     <div className="flex justify-end gap-2">
+                         <Button type="button" variant="secondary" onClick={onClose}>
+-                            Cancel
++                            {__('Cancel')}
+                         </Button>
+                         <Button type="submit" variant="accent">
+                             Mark as Done
+@@ -311,13 +311,13 @@ export default function SupervisorWorkOrderShow() {
+                         {status === 'PENDING' && (
+                             <>
+                                 <Button variant="primary" onClick={() => post('accept')}>
+-                                    Accept
++                                    {__('Accept')}
+                                 </Button>
+                                 <Button
+                                     variant="danger"
+                                     onClick={() => confirm({ title: __('Reject this work order?') }, () => post('reject'))}
+                                 >
+-                                    Reject
++                                    {__('Reject')}
+                                 </Button>
+                             </>
+                         )}
+@@ -326,24 +326,30 @@ export default function SupervisorWorkOrderShow() {
+                                 variant="danger"
+                                 onClick={() => confirm({ title: __('Reject this work order?') }, () => post('reject'))}
+                             >
+-                                Reject
++                                {__('Reject')}
+                             </Button>
+                         )}
+                         {status === 'IN_PROGRESS' && (
+                             <>
+                                 <Button variant="secondary" onClick={() => post('pause')}>
+-                                    Pause
++                                    {__('Pause')}
+                                 </Button>
+                                 <Button variant="accent" onClick={() => setShowDoneModal(true)}>
+-                                    Done
++                                    {__('Done')}
+                                 </Button>
+                             </>
+                         )}
++                        {/* K Garden: waiting between batches after making something (a batch ended short) */}
++                        {['PENDING', 'ACCEPTED'].includes(status) && Number(workOrder.produced_qty) > 0 && (
++                            <Button variant="accent" onClick={() => setShowDoneModal(true)}>
++                                {__('Done')}
++                            </Button>
++                        )}
+                         {/* CHANGE_HOLD resumes here too; the backend refuses it until an
+                             approved change has been applied and answers with the reason (#182). */}
+                         {['PAUSED', 'CHANGE_HOLD'].includes(status) && (
+                             <Button variant="primary" onClick={() => post('resume')}>
+-                                Resume
++                                {__('Resume')}
+                             </Button>
+                         )}
+ 
+@@ -352,7 +358,7 @@ export default function SupervisorWorkOrderShow() {
+                                 variant="primary"
+                                 onClick={() => confirm({ title: __('Reopen this work order?') }, () => post('reopen'))}
+                             >
+-                                Reopen
++                                {__('Reopen')}
+                             </Button>
+                         ) : (
+                             <>
