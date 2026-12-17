@@ -1,0 +1,20 @@
+name: kgarden-planner
+
+services:
+  web:
+    image: kgarden/planner-web:${PLANNER_TAG:-latest}
+    container_name: kgarden-planner-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8028:8080"
+    mem_limit: 64m
+
+  api:
+    image: kgarden/planner-api:${PLANNER_TAG:-latest}
+    container_name: kgarden-planner-api
+    restart: unless-stopped
+    environment:
+      OPS_API_TOKEN: ${OPS_API_TOKEN:?set OPS_API_TOKEN in .env}
+    ports:
+      - "127.0.0.1:8029:8080"
+    mem_limit: 768m
