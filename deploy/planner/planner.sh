@@ -4,6 +4,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OPS="${OPS_DIR:-$HOME/Desktop/KGOffice/open-planner-studio}"
 REMOTE_DIR="server/apps/kgarden-planner"
+PLATFORM_BASE="/assets/kgarden-planner/"
 
 tag() {
   local sha
@@ -19,7 +20,8 @@ build() {
     echo "open-planner-studio has uncommitted changes; commit first" >&2
     exit 1
   fi
-  (cd "$OPS" && npm ci --no-audit --no-fund && npm run build)
+  (cd "$OPS" && npm ci --no-audit --no-fund && npm run build && npm run build:platform -- --base "$PLATFORM_BASE")
+  echo "$sha" > "$OPS/dist-platform/COMMIT"
   ctx="$(mktemp -d)"
   trap 'rm -rf "$ctx"' RETURN
   cp "$HERE/Dockerfile.web" "$HERE/nginx.conf" "$ctx/"
@@ -34,8 +36,13 @@ ship() {
   t="$(tag)"
   docker save "kgarden/planner-web:$t" "kgarden/planner-web:latest" "kgarden/planner-api:$t" "kgarden/planner-api:latest" \
     | gzip | ssh "$host" 'export PATH=/opt/homebrew/bin:$PATH; gunzip | docker load'
-  ssh "$host" "mkdir -p ~/$REMOTE_DIR"
+  ssh "$host" "mkdir -p ~/$REMOTE_DIR/platform"
   scp "$HERE/compose.yaml" "$host:$REMOTE_DIR/compose.yaml"
+  if [ "$(cat "$OPS/dist-platform/COMMIT" 2>/dev/null)" != "$(git -C "$OPS" rev-parse HEAD)" ]; then
+    echo "dist-platform is not from HEAD; run planner.sh build first" >&2
+    exit 1
+  fi
+  rsync -a --delete "$OPS/dist-platform/" "$host:$REMOTE_DIR/platform/"
   ssh "$host" "cd ~/$REMOTE_DIR && grep -qs '^PLANNER_TAG=' .env && sed -i '' 's/^PLANNER_TAG=.*/PLANNER_TAG=$t/' .env || echo 'PLANNER_TAG=$t' >> .env
     grep -qs '^OPS_API_TOKEN=' .env || echo \"OPS_API_TOKEN=\$(openssl rand -hex 24)\" >> .env
     chmod 600 .env

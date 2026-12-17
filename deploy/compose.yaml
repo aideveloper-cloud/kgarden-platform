@@ -98,6 +98,11 @@ services:
     <<: *erpnext
     mem_limit: 128m
     command: ["nginx-entrypoint.sh"]
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+      # KGF-Planner bundle (deploy/planner/planner.sh ship), opened at /kgarden-planner behind ERPNext's sign-in
+      - ${PLANNER_BUNDLE:-../kgarden-planner/platform}:/home/frappe/frappe-bench/sites/assets/kgarden-planner:ro
     environment:
       BACKEND: backend:8000
       SOCKETIO: websocket:9000
