@@ -284,7 +284,7 @@ class OpenBoxes:
         pw = secrets.token_hex(24)   # never used: sign-in is through Keycloak
         form = {"username": p.code, "email": p.email, "firstName": p.first_name or p.code,
                 "lastName": p.last_name or "-", "password": pw, "passwordConfirm": pw,
-                "locale": "en", "timezone": "Asia/Bangkok", "_active": ""}
+                "locale": "th", "timezone": "Asia/Bangkok", "_active": ""}   # KGF-Warehouse is in Thai
         if p.enabled:
             form["active"] = "on"
         _, _, url = self.h.call("POST", "/user/save", form=form)

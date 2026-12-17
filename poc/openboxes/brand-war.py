@@ -7,7 +7,12 @@
   favicons become the KGF mark (brand/);
 * "OpenBoxes" in the screen texts (messages*.properties, used by the pages and the React screens) and in
   the compiled page templates (gsp_*.class: the browser tab title, the footer) becomes "KGF-Warehouse";
-  "Powered by OpenBoxes" becomes "K Garden & Fence".
+  "Powered by OpenBoxes" becomes "K Garden & Fence";
+* Thai: i18n/messages_th.properties (OpenBoxes ships no Thai) is added, and application.yml gets 'th' as
+  a supported locale and the default one (a person can still pick another language in their profile).
+  OpenBoxes reads the default language from the base messages.properties (LocalizationService, used by the
+  React screens), so the base file becomes Thai (plus any English text Thai lacks) and the English texts move
+  to messages_en.properties.
 
 Only files are swapped (no recompiling), so it also works on the release WAR. Safe to run twice.
 OpenBoxes is EPL-1.0: the source notices inside the WAR are kept. build-war.sh runs this at the end.
@@ -26,6 +31,10 @@ FILES = {
     "WEB-INF/classes/assets/favicon.ico": HERE / "brand/favicon.ico",
     "images/favicon.ico": HERE / "brand/favicon.ico",
 }
+THAI = HERE / "i18n/messages_th.properties"
+THAI_PATH = "WEB-INF/classes/messages_th.properties"
+BASE_PATH = "WEB-INF/classes/messages.properties"
+EN_PATH = "WEB-INF/classes/messages_en.properties"
 # "OpenBoxes" as a word; not "OpenBoxes ID" (the record id column name people import by)
 WORD = re.compile(r"\bOpenBoxes\b(?! ID)")
 
@@ -40,7 +49,27 @@ def rebrand_messages(data: bytes) -> bytes:
             key, _, value = line.partition("=")
             line = key + "=" + WORD.sub(BRAND, value)
         out.append(line)
+    if not any(l.startswith("locale.th.label=") for l in out):   # the language picker's name for Thai
+        out.append(("" if not out or out[-1].endswith("\n") else "\n") + "locale.th.label=\\u0e44\\u0e17\\u0e22\n")
     return "".join(out).encode("iso-8859-1")
+
+
+def thai_base(english: bytes) -> bytes:
+    """Thai texts first, then every English line whose key Thai does not have (so nothing goes missing)."""
+    thai = THAI.read_bytes().decode("iso-8859-1")
+    keys = {l.partition("=")[0] for l in thai.splitlines() if "=" in l and not l.startswith("#")}
+    extra = [l for l in english.decode("iso-8859-1").splitlines()
+             if "=" in l and not l.lstrip().startswith("#") and l.partition("=")[0] not in keys]
+    text = thai.rstrip("\n") + "\n" + ("# English texts not in i18n/messages_th.properties\n" + "\n".join(extra) + "\n" if extra else "")
+    return text.encode("iso-8859-1")
+
+
+def thai_config(data: bytes) -> bytes:
+    """application.yml: default locale Thai, and Thai in the supported list (once)."""
+    text = data.decode("utf-8")
+    text = re.sub(r"(\n\s+defaultLocale: )'en'", r"\1'th'", text, count=1)
+    text = re.sub(r"(\n\s+supportedLocales: \[)(?![^\]]*'th')", r"\1'th', ", text, count=1)
+    return text.encode("utf-8")
 
 
 def rebrand_class(data: bytes) -> bytes:
@@ -75,17 +104,28 @@ def main(war: str) -> None:
     tmp = war + ".branding"
     changed = 0
     with zipfile.ZipFile(war) as src, zipfile.ZipFile(tmp, "w") as dst:
+        names = set(src.namelist())
+        # the English texts: the release's base file, or (already branded once) the moved copy
+        english = rebrand_messages(src.read(EN_PATH if EN_PATH in names else BASE_PATH))
         for info in src.infolist():
+            if info.filename in (THAI_PATH, EN_PATH):
+                continue   # re-added below
             data = src.read(info.filename)
             new = data
             if info.filename in FILES:
                 new = FILES[info.filename].read_bytes()
+            elif info.filename == BASE_PATH:
+                new = thai_base(english)
             elif re.fullmatch(r"WEB-INF/classes/messages(_[A-Za-z_]+)?\.properties", info.filename):
                 new = rebrand_messages(data)
+            elif info.filename == "WEB-INF/classes/application.yml":
+                new = thai_config(data)
             elif info.filename.startswith("WEB-INF/classes/gsp_") and info.filename.endswith(".class") and b"OpenBoxes" in data:
                 new = rebrand_class(data)
             changed += new != data
             dst.writestr(info, new, compress_type=info.compress_type)
+        dst.writestr(THAI_PATH, rebrand_messages(THAI.read_bytes()), compress_type=zipfile.ZIP_DEFLATED)
+        dst.writestr(EN_PATH, english, compress_type=zipfile.ZIP_DEFLATED)
     os.replace(tmp, war)
     print(f"branded {war}: {changed} files changed")
 

@@ -86,6 +86,21 @@ Source notices stay in the code, and ConstructionERP's About page credits it. AG
 changed version over the network must be able to get its source: before go-live, put our changed source somewhere
 staff can download it (e.g. an internal git server) and link it from the About pages.
 
+## Warehouse in Thai (2026-12-01)
+
+OpenBoxes ships no Thai, so KGF-Warehouse was in English. `openboxes/i18n/messages_th.properties` holds every
+screen text in Thai: the 5,011 texts of the release's `messages.properties` plus ~660 texts that exist only as
+defaults in the pages and code (menus, older screens). `brand-war.py` adds it to the WAR and makes Thai the
+default language (`application.yml` `defaultLocale: 'th'`, `th` first in `supportedLocales`). OpenBoxes reads the
+default language from the base `messages.properties` (the React screens' `/api/localizations`), so the base file
+becomes the Thai one and the English texts move to `messages_en.properties`: English stays a choice in a person's
+profile. Accounts without a language (and new ones: `sync/access_sync.py` now creates them with `th`) see Thai.
+Accounts the sync made before this were saved as English; switch them once, on the OpenBoxes database:
+`UPDATE user SET locale = 'th' WHERE locale IS NULL OR locale = 'en';`
+Still English: names in the data (location types, categories), a few texts written straight into the page code
+("Loading ..."), and dates keep the configured formats. A new OpenBoxes version may add texts: compare its
+`messages.properties` keys with the Thai file before upgrading.
+
 ## Straight to the work after sign-in (2026-12-01)
 
 The home page (/kgarden-apps) no longer stops at the app list: after signing in, people land on the to-do page of
