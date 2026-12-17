@@ -27,6 +27,7 @@ PEOPLE = [  # (email, employee code, [(app, role)]) - the Keycloak test realm ha
     ("t0002@example.com", "t0005", [("ERPNEXT", "accounting")]),            # Keycloak t0005: email NOT verified
     ("nobody@example.com", "t0003", [("OPENBOXES", "operator")]),           # no ERPNext role: home page only
     ("t0002.production@kgarden.test", "t0002", [("OPENMES", "operator")]),  # production team
+    ("admin.test@example.com", "t0009", "superadmin"),                     # sees everything (KC_ADMIN_TEST_PASSWORD)
 ]
 
 
@@ -78,6 +79,9 @@ def main():
             u.email, u.first_name, u.send_welcome_email = email, "Test " + code, 0
         u.kg_employee_code = code
         u.set("kg_app_access", [])
+        if apps == "superadmin":   # every app as admin, team ผู้ดูแลระบบ (Keycloak: every app's group)
+            u.kg_superadmin, u.kg_team, u.last_name = 1, "ผู้ดูแลระบบ", "Admin"
+            apps = []
         for app, role in apps:
             u.append("kg_app_access", {"app": app, "app_role": role})
         u.save(ignore_permissions=True)

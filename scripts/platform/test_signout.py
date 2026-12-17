@@ -4,6 +4,7 @@ or in any app - Keycloak tells every app they used, and each app ends its own se
 not left signed in to OpenBoxes / OpenMES / ConstructionERP / ERPNext as the previous person. Each app refuses
 a logout_token that is not signed by Keycloak."""
 import json
+import time
 import re
 import urllib.parse
 import uuid
@@ -20,7 +21,7 @@ def erp_user(b):
 
 
 def home_sign_out(b):
-    shown, st, url, page = go(b, HOME + "?all=1")
+    shown, st, url, page = go(b, HOME)
     csrf = re.search(r'name="csrf_token" value="([^"]+)"', page)
     st, loc, _ = call(b, ERP + "/api/method/kgarden.access.home.logout", {"csrf_token": csrf.group(1) if csrf else ""}, method="POST")
     confirm_keycloak_logout(b, loc)
@@ -39,6 +40,7 @@ def signed_in_openmes(b):
 # 1. t0001: home page -> OpenBoxes; sign out at the home page -> OpenBoxes is signed out too
 b = browser()
 go(b, HOME, "t0001")
+go(b, ERP + "/kgarden-open?app=OPENBOXES")   # open the module from the home page
 R.check("t0001 is signed in to ERPNext and OpenBoxes", erp_user(b) == "t0001@example.com" and signed_in_openboxes(b))
 home_sign_out(b)
 R.check("after signing out at the home page, OpenBoxes is signed out too", not signed_in_openboxes(b))
@@ -47,6 +49,7 @@ R.check("... and ERPNext", erp_user(b) in (None, "Guest"))
 # 2. t0002: home page -> OpenMES; sign out at the home page -> OpenMES is signed out too
 b = browser()
 go(b, HOME, "t0002")
+go(b, ERP + "/kgarden-open?app=OPENMES")
 R.check("t0002 is signed in to OpenMES", signed_in_openmes(b))
 home_sign_out(b)
 R.check("after signing out at the home page, OpenMES is signed out too", not signed_in_openmes(b))
@@ -54,13 +57,21 @@ R.check("after signing out at the home page, OpenMES is signed out too", not sig
 # 3. sign out in an app (OpenMES) -> the home page (ERPNext) is signed out too
 b = browser()
 go(b, HOME, "t0002")
-go(b, HOME + "?all=1")
+go(b, ERP + "/kgarden-open?app=OPENMES")
 R.check("t0002 is signed in to ERPNext and OpenMES", erp_user(b) not in (None, "Guest") and signed_in_openmes(b), erp_user(b))
 st, _, page = call(b, OM + "/operator/queue")
 token = re.search(r'name="csrf-token" content="([^"]+)"', page) or re.search(r'"csrf_token":"([^"]+)"', page)
-st, loc, _ = call(b, OM + "/logout", {"_token": token.group(1) if token else ""}, method="POST")
+for _ in range(8):   # OpenMES throttles sign-in/out per address (shared with the other tests): wait it out
+    st, loc, _ = call(b, OM + "/logout", {"_token": token.group(1) if token else ""}, method="POST")
+    if st != 429:
+        break
+    time.sleep(10)
 go(b, urllib.parse.urljoin(OM, loc or "/"), stop_at=OM + "/login")   # OpenMES ends the Keycloak session
-R.check("after signing out in OpenMES, ERPNext is signed out too", erp_user(b) in (None, "Guest"), erp_user(b))
+for _ in range(5):   # Keycloak's back-channel call to ERPNext: give it a moment
+    if erp_user(b) in (None, "Guest"):
+        break
+    time.sleep(1)
+R.check("after signing out in OpenMES, ERPNext is signed out too", erp_user(b) in (None, "Guest"), (erp_user(b), st, (loc or "")[:90]))
 
 # 4. k1004: ConstructionERP; sign out at the home page -> its ConstructionERP tokens stop working
 b = browser()

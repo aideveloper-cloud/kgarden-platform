@@ -45,7 +45,8 @@ def load_env(*names):
 
 def passwords():
     return {"t0001": os.environ["T_PW"], "t0003": os.environ["T_PW"], "t0005": os.environ["T_PW"],
-            "t0002": os.environ["KC_TEST_USER_PASSWORD"], "k1004": os.environ.get("KC_CERP_TEST_PASSWORD", "")}
+            "t0002": os.environ["KC_TEST_USER_PASSWORD"], "k1004": os.environ.get("KC_CERP_TEST_PASSWORD", ""),
+            "t0009": os.environ.get("KC_ADMIN_TEST_PASSWORD", "")}
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

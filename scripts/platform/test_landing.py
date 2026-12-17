@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""After signing in at the K Garden home page people land straight on their work ("หน้างานที่ต้องทำ"), not the
-app list: the landing app from the User form (หน้าแรกหลังเข้าระบบ, kg_landing_app) or their only app, on that app's
-to-do page for their role (kgarden access/desktop.py WORK_PAGES). Several apps and no landing app: the app list.
-/kgarden-apps?all=1 always shows the list. Local ERPNext (bench), Keycloak and the module copies."""
+"""After signing in everyone lands on the K Garden home page (/kgarden-apps; user decision 2026-12-02); a module
+chosen there opens on the person's to-do page in it (/kgarden-open, kgarden access/desktop.py WORK_PAGES).
+Local ERPNext (bench), Keycloak and the module copies."""
 import subprocess
 import pathlib
 
 from common import CE, ERP, HOME, OB, Results, browser, call, go, load_env
 
 load_env("test.env")
-R = Results("Land on the work page after sign-in")
+R = Results("Land on the home page; modules open on the work page")
 BENCH = pathlib.Path.home() / "frappe-bench"
 
 
@@ -26,26 +25,25 @@ def set_landing(code, app):
     bench("frappe.db.set_value", "--args", f'["User", "{user_of(code)}", "kg_landing_app", "{app or ""}"]')
 
 
-# K1004: ConstructionERP purchaser -> purchasing
+# Everyone lands on the K Garden home page (user decision 2026-12-02); a module there opens on the person's to-do page
+# K1004: ConstructionERP purchaser -> home; KGF-Construction -> purchasing
 b = browser()
-shown, st, url, _ = go(b, HOME, "k1004", stop_at=CE)
-R.check("k1004 (ConstructionERP, จัดซื้อ) lands on ConstructionERP purchasing", shown and url == CE + "/procurement", f"{st} {url}")
+shown, st, url, body = go(b, HOME, "k1004", stop_at=CE)
+R.check("k1004 lands on the K Garden home page", shown and url == HOME, f"{st} {url}")
+shown, st, url, _ = go(b, ERP + "/kgarden-open?app=CERP", stop_at=CE)
+R.check("... KGF-Construction opens on k1004's to-do page: purchasing", url == CE + "/procurement", f"{st} {url}")
 
-# T0001: ERPNext + warehouse. Without a landing app: the list; with ERPNext as landing app: the desk
+# the landing app on the User form no longer sends people past the home page
 before = bench("frappe.db.get_value", "--args", f'["User", "{user_of("T0001")}", "kg_landing_app"]').strip('"')
 try:
-    set_landing("T0001", None)
+    set_landing("T0001", "ERPNEXT")
     b = browser()
     shown, st, url, body = go(b, HOME, "t0001", stop_at=OB)
-    R.check("t0001 with two apps and no landing app gets the app list", url == HOME and 'class="app"' in body, f"{st} {url}")
-    set_landing("T0001", "ERPNEXT")
-    st, loc, _ = call(b, HOME)
-    R.check("landing app ERPNext -> the desk", st == 302 and loc.endswith("/desk"), f"{st} {loc}")
-    set_landing("T0001", "WMS")   # an app t0001 may not open is ignored
-    st, loc, body = call(b, HOME)
-    R.check("a landing app the person may not open is ignored (app list)", st == 200 and 'class="app"' in body, f"{st} {loc}")
+    R.check("t0001 with a landing app still lands on the home page", url == HOME and 'class="mod"' in body, f"{st} {url}")
     st, _, body = call(b, HOME + "?all=1")
-    R.check("?all=1 always shows the app list", st == 200 and 'class="app"' in body, st)
+    R.check("the old ?all=1 address still shows the home page", st == 200 and 'class="mod"' in body, st)
+    shown, st, url, _ = go(b, ERP + "/kgarden-open?app=OPENBOXES", stop_at=OB)
+    R.check("KGF-Warehouse opens on t0001's to-do page: the receiving list", url == OB + "/stockMovement/list?direction=INBOUND", f"{st} {url}")
 finally:
     set_landing("T0001", before or None)
 
