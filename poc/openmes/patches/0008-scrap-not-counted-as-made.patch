@@ -1,0 +1,39 @@
+diff --git a/backend/app/Services/WorkOrder/BatchService.php b/backend/app/Services/WorkOrder/BatchService.php
+index 7489bdf..c32784d 100644
+--- a/backend/app/Services/WorkOrder/BatchService.php
++++ b/backend/app/Services/WorkOrder/BatchService.php
+@@ -616,7 +616,7 @@ private function finishBatchIfComplete(Batch $batch, BatchStep $step, User $user
+             // Transfer flow: the batch produced exactly what left its last step.
+             $producedQty = ProductionFlow::isTransfer()
+                 ? (float) ($batch->lastEffectiveStep()?->passed_qty ?? 0)
+-                : ($data['produced_qty'] ?? $batch->target_qty);
++                : ($data['produced_qty'] ?? $this->goodQtyAfterScrap($batch, $step));
+             $this->completeBatch($batch, $producedQty);
+             $this->allocationService->consumeForBatch($batch);
+ 
+@@ -626,6 +626,25 @@ private function finishBatchIfComplete(Batch $batch, BatchStep $step, User $user
+ 
+     }
+ 
++    /**
++     * K Garden 0008: the good quantity of a batch finished without a quantity (the tablet's Done button):
++     * its target less the scrap reported while it ran. Before, the whole target counted as made, so a
++     * scrapped piece reached stock (and ERPNext) as a good one. Scrap the operator reports on the order
++     * (no step) since the batch was made is attributed to the completing step, so it counts for this batch
++     * only; scrap reported on this batch's steps counts as well. Materials stay as allocated for the target:
++     * the scrapped piece used them.
++     */
++    private function goodQtyAfterScrap(Batch $batch, BatchStep $step): float
++    {
++        ScrapEntry::where('work_order_id', $batch->work_order_id)
++            ->whereNull('batch_step_id')
++            ->where('reported_at', '>=', $batch->created_at)
++            ->update(['batch_step_id' => $step->id]);
++        $scrap = (float) ScrapEntry::whereIn('batch_step_id', $batch->steps()->pluck('id'))->sum('quantity');
++
++        return max(0.0, round((float) $batch->target_qty - $scrap, 2));
++    }
++
+     /**
+      * Update batch status based on steps.
+      */

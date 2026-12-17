@@ -68,8 +68,10 @@ def finish(order_no):
     return st, raw[:200]
 
 
-def floor(order_no, target, good, scrap):
-    """The operator's tablet: accept, one batch, complete its steps, report scrap (admin token stands in)."""
+def floor(order_no, target, good, scrap, tablet=False):
+    """The operator's tablet: accept, one batch, complete its steps, report scrap (admin token stands in).
+    tablet=True does it as the tablet screen does: scrap reported on the order (no step) while the step runs,
+    then Done without a quantity (OpenMES then counts the target less that scrap, K Garden patch 0008)."""
     for _ in range(10):   # OpenMES throttles sign-ins per address (shared with the other tests): wait it out
         st, _, raw = call(browser(), OM + "/api/auth/login", headers={"Accept": "application/json"},
                           json_body={"username": "admin", "password": os.environ["OPENMES_ADMIN_PASSWORD"]})
@@ -86,6 +88,15 @@ def floor(order_no, target, good, scrap):
         j("POST", f"/api/v1/work-orders/{wid}/accept", {})
     batch = j("POST", f"/api/v1/work-orders/{wid}/batches", {"target_qty": target})["data"]
     steps = batch.get("steps") or j("GET", f"/api/v1/batches/{batch['id']}")["data"]["steps"]
+    if tablet:
+        reasons = j("GET", "/api/v1/scrap-reasons")
+        reasons = reasons.get("data", reasons)
+        for s in steps:
+            j("POST", f"/api/v1/batch-steps/{s['id']}/start", {})
+        j("POST", f"/api/v1/work-orders/{wid}/scrap-entries", {"quantity": scrap, "scrap_reason_id": reasons[0]["id"]})
+        for s in steps:
+            j("POST", f"/api/v1/batch-steps/{s['id']}/complete", {})
+        return
     for s in steps:
         j("POST", f"/api/v1/batch-steps/{s['id']}/start", {})
         j("POST", f"/api/v1/batch-steps/{s['id']}/complete", {"produced_qty": good})
@@ -158,6 +169,24 @@ st, msg = finish(wo)   # the supervisor completes the order with 3 of 4 made
 R.check("OpenMES: the order is completed (DONE)", st in (200, 201), (st, msg))
 out = bridge("results")
 R.check("finished in OpenMES (3 of 4): the ERPNext Work Order is closed", wo_doc()["status"] == "Closed", (wo_doc()["status"], out[-200:]))
+
+# 2c. the tablet: 1 of 3 scrapped, reported on the order, then Done without a quantity -> 2 good, not 3
+wo3 = work_order(3)
+bridge("orders")
+ob.change(ob.depot_id(DEPOT), "RECEIPT", f"test-opening-{RUN}-tablet", [{"productId": ob.product_id("RM-PIPE"), "quantity": 6},
+                                                                      {"productId": ob.product_id("RM-PLATE"), "quantity": 3}], mb.iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)))
+before = on_hand(ob)
+floor(wo3, 3, None, 1, tablet=True)
+k = {"X-Api-Key": os.environ["OPENMES_API_KEY"], "Accept": "application/json"}
+made = json.loads(call(browser(), OM + f"/api/v1/erp/work-orders/{urllib.parse.quote(wo3, safe='')}?by=order_no", headers=k)[2])["data"]
+R.check("tablet: 1 of 3 scrapped -> OpenMES counts 2 made, not 3", float(made.get("produced_qty") or 0) == 2, made.get("produced_qty"))
+bridge("results")
+after = on_hand(ob)
+R.check("tablet: OpenBoxes -6 pipes, -3 plates (the scrapped post used them), +2 posts",
+        (before["RM-PIPE"] - after["RM-PIPE"], before["RM-PLATE"] - after["RM-PLATE"], after["FG-POST"] - before["FG-POST"]) == (6, 3, 2), f"{before} -> {after}")
+mirror()
+w3 = erp("GET", f"/api/resource/Work%20Order/{urllib.parse.quote(wo3)}")[1]["data"]
+R.check("tablet: the ERPNext Work Order shows 2 produced", w3["produced_qty"] == 2, (w3["produced_qty"], w3["status"]))
 
 # 3. shortage: a second order uses more than is on hand -> refused, nothing half-posted, retried later
 wo2 = work_order(50)

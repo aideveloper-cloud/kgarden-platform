@@ -6,7 +6,7 @@ runs (batches) and their steps on tablets, good / scrap with reasons, materials,
 API in the open core** (`/api/v1/erp/*`, `omk_` keys with scopes): import products, materials, BOMs,
 routings and work orders; read results with `?include=consumption,scrap,costs`; webhooks.
 
-Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg12` = patches 0001–0007; `-kg11` kept on ServerKG to roll back to).
+Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg13` = patches 0001–0008; `-kg12` kept on ServerKG to roll back to).
 
 ## Patches (apply to a v0.29.3 checkout, build with the upstream compose file)
 
@@ -19,6 +19,7 @@ Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg1
 | `0005-backchannel-logout.patch` | One sign-out for all K Garden apps: the sign-in remembers its Keycloak session (`sid`, in the cache); `POST /auth/keycloak/backchannel-logout` (no CSRF; a logout_token checked against Keycloak's keys, issuer, audience, age) deletes that OpenMES session. |
 | `0006-thai-operator-screens.patch` | More Thai (2026-12-01): every string on the operator screens (queue, workstation, SN labels, packing station), the shared tables, filters and date pickers, and the supervisor screens - 272 more, `lang/th.json` now 1097. Operator tab titles go through the translation too. |
 | `0007-complete-short-orders.patch` | An order whose batch ended short of plan (e.g. scrap: 3 of 4) waits between batches (PENDING) and could never be finished - another batch would exceed the plan and only running orders could be completed. Now an order that has produced something can be completed while it waits (API `POST /work-orders/{id}/complete` and the supervisor's Done button), so the ERPNext Work Order is closed too. The supervisor's action buttons go through the translation. |
+| `0008-scrap-not-counted-as-made.patch` | Found in the hands-on test 2026-12-17: on the tablet the operator reports scrap on the order, then presses Done, which sends no quantity, and OpenMES counted the whole batch target as made (3 made with 1 scrapped → 3 posts in stock and in ERPNext). A batch finished without a quantity now counts its target less the scrap reported since the batch was made (order-level scrap is attributed to the completing step, so it counts once). Materials stay as allocated for the target: the scrapped piece used them. A quantity sent with the step (API) is kept as before. Scrap reported after Done still does not lower the count. |
 
 Settings (backend env): `KEYCLOAK_ISSUER` (browser address of the realm), `KEYCLOAK_INTERNAL_ISSUER` (as the
 server reaches it), `KEYCLOAK_CLIENT_ID=openmes`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_PROMPT` (default
