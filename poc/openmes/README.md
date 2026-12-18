@@ -6,7 +6,7 @@ runs (batches) and their steps on tablets, good / scrap with reasons, materials,
 API in the open core** (`/api/v1/erp/*`, `omk_` keys with scopes): import products, materials, BOMs,
 routings and work orders; read results with `?include=consumption,scrap,costs`; webhooks.
 
-Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg16` = patches 0001–0011 on ServerKG, `-kg15` kept to roll back to; `0.29.3-kg17` = patches 0001–0012 on KB-PC-07, `-kg13` kept).
+Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg16` = patches 0001–0011 on ServerKG, `-kg15` kept to roll back to; `0.29.3-kg18` = patches 0001–0013 on KB-PC-07, `-kg17` and `-kg13` kept).
 
 ## Patches (apply to a v0.29.3 checkout, build with the upstream compose file)
 
@@ -24,6 +24,7 @@ Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg1
 | `0010-scrap-on-finished-orders.patch` | The tablet's order page shows the scrap Report button on a DONE order too (hidden only when CANCELLED), so a piece found bad after Done is reported where the operator works; 0009 takes it off the good quantity. The queue lists the 10 latest finished orders of the line. |
 | `0011-thai-everywhere.patch` | Thai on every screen (2026-12-18): `lang/th.json` 1098 → 4478 strings (the admin screens, settings, reports and every server message), Laravel's own messages in `lang/th/` (form validation, sign-in, pagination, password reset). 120 server flash messages, 6 validation/abort messages and 38 texts written straight into pages did not go through the translation at all ("Step completed." on the tablet); they do now. Translations batch-made against the existing glossary (ใบสั่งผลิต, รอบผลิต, สถานีงาน…), placeholders checked. |
 | `0012-stock-overview.patch` | Warehouses > ภาพรวมคลัง (`/admin/stock-overview`, access tab `materials`), the view the factory used in production-pos (pos.kgarden.co.th/dashboard): a card per warehouse (materials in stock, totals per unit, movements today), today's receipts/issues, out-of-stock materials and the latest 100 stock movements, filterable by warehouse. Read-only. Data: `import/pos-import.php` (2026-12-18). |
+| `0013-thai-lookup-labels.patch` | 61 labels that pages keep in lookup tables and translate at render time had no Thai yet (found checking KB-PC-07 after kg17): report date presets (เมื่อวาน, เดือนนี้…), stock movement types and sources on the material page, machine-counter states, inspection results. The material page names history imported from production-pos (`นำเข้าจาก pos เดิม`). |
 
 Settings (backend env): `KEYCLOAK_ISSUER` (browser address of the realm), `KEYCLOAK_INTERNAL_ISSUER` (as the
 server reaches it), `KEYCLOAK_CLIENT_ID=openmes`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_PROMPT` (default

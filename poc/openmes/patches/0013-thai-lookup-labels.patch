@@ -1,0 +1,104 @@
+From ffdf7bb73b1e8c0d3e0b71ecf18297d46540621d Mon Sep 17 00:00:00 2001
+From: anthovai <anthovai.klowns@gmail.com>
+Date: Fri, 18 Dec 2026 11:10:26 +0700
+Subject: [PATCH] K Garden 0013: Thai for labels kept in lookup tables
+
+Date presets on the reports, stock movement types and sources on the
+material page, machine-counter states, inspection results: 61 labels that
+pages translate at render time but th.json did not have. The material page
+names the source of history imported from production-pos.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backend/lang/th.json                          | 63 ++++++++++++++++++-
+ .../js/Pages/admin/materials/Show.jsx         |  2 +
+ 2 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/backend/lang/th.json b/backend/lang/th.json
+index 1753bf6..6dd25d2 100644
+--- a/backend/lang/th.json
++++ b/backend/lang/th.json
+@@ -4492,5 +4492,66 @@
+     "Movements today": "เคลื่อนไหววันนี้",
+     "Recent movements": "การเคลื่อนไหวล่าสุด",
+     "Show all warehouses": "แสดงทุกคลัง",
+-    "No movements yet.": "ยังไม่มีการเคลื่อนไหว"
++    "No movements yet.": "ยังไม่มีการเคลื่อนไหว",
++    "Accept with deviation": "ยอมรับแบบมีข้อยกเว้น",
++    "All time": "ทั้งหมด",
++    "At destination": "ถึงปลายทางแล้ว",
++    "Baseline established": "ตั้งค่าตั้งต้นแล้ว",
++    "Baseline requested": "ขอค่าตั้งต้นแล้ว",
++    "Conditional pass": "ผ่านแบบมีเงื่อนไข",
++    "Configuration required": "ต้องตั้งค่าก่อน",
++    "Configured": "ตั้งค่าแล้ว",
++    "Connected": "เชื่อมต่อแล้ว",
++    "Connecting": "กำลังเชื่อมต่อ",
++    "Consumption": "ใช้ในการผลิต",
++    "Count at Station / Step": "นับที่สถานี / ขั้นตอน",
++    "Create Issue": "สร้างปัญหา",
++    "Disconnected": "ขาดการเชื่อมต่อ",
++    "Dismissed": "ไม่นำมาใช้",
++    "ERP sync": "ซิงก์จาก ERP",
++    "Event ID required": "ต้องมีรหัสเหตุการณ์",
++    "Explicit counting required": "ต้องนับแบบระบุชัดเจน",
++    "External": "ภายนอก",
++    "Fit check": "ตรวจการประกอบ",
++    "Future reading": "ค่าที่อ่านมีเวลาล่วงหน้า",
++    "In transit": "กำลังขนย้าย",
++    "Increment": "ค่าเพิ่มขึ้น",
++    "Internal": "ภายใน",
++    "Invalid counter value": "ค่าตัวนับไม่ถูกต้อง",
++    "Last 7 days": "7 วันที่ผ่านมา",
++    "Last month": "เดือนที่แล้ว",
++    "Legacy counting enabled": "เปิดการนับแบบเดิม",
++    "Log Event": "บันทึกเหตุการณ์",
++    "Manual adjustment": "ปรับยอดด้วยมือ",
++    "Manual receipt": "รับเข้าด้วยมือ",
++    "Material allocation": "จองวัตถุดิบ",
++    "Not assigned": "ยังไม่ได้มอบหมาย",
++    "Out-of-order reading": "ค่าที่อ่านมาไม่เรียงลำดับ",
++    "Partially applied": "ใช้ไปบางส่วน",
++    "Printed for every unit scanned at the packing station.": "พิมพ์ทุกชิ้นที่สแกนที่สถานีแพ็ก",
++    "Printed when a carton closes.": "พิมพ์เมื่อปิดกล่อง",
++    "Printed when a pallet closes.": "พิมพ์เมื่อปิดพาเลท",
++    "Pulse": "พัลส์",
++    "Pulse must equal one": "พัลส์ต้องเท่ากับ 1",
++    "Quality review required": "ต้องตรวจคุณภาพ",
++    "Reclassification": "เปลี่ยนประเภท",
++    "Reconciled": "กระทบยอดแล้ว",
++    "Set Work Order Status": "ตั้งสถานะใบสั่งผลิต",
++    "Setup": "ตั้งเครื่อง",
++    "Source changed": "แหล่งข้อมูลเปลี่ยน",
++    "Step blocked": "ขั้นตอนถูกบล็อก",
++    "Stock adjustment": "ปรับยอดสต็อก",
++    "Stock document": "เอกสารสต็อก",
++    "Stock return": "คืนสต็อก",
++    "Stock transfer": "โอนสต็อก",
++    "This month": "เดือนนี้",
++    "Timestamp required": "ต้องมีเวลา",
++    "Total (quality unknown)": "รวม (ไม่ทราบคุณภาพ)",
++    "Unchanged": "ไม่เปลี่ยนแปลง",
++    "Update Batch Step": "อัปเดตขั้นตอนรอบผลิต",
++    "Update Line Status": "อัปเดตสถานะไลน์",
++    "Update Work Order Qty": "อัปเดตจำนวนใบสั่งผลิต",
++    "Webhook Forward": "ส่งต่อ Webhook",
++    "Yesterday": "เมื่อวาน",
++    "Imported from production-pos": "นำเข้าจาก pos เดิม"
+ }
+diff --git a/backend/resources/js/Pages/admin/materials/Show.jsx b/backend/resources/js/Pages/admin/materials/Show.jsx
+index 849817c..8116560 100644
+--- a/backend/resources/js/Pages/admin/materials/Show.jsx
++++ b/backend/resources/js/Pages/admin/materials/Show.jsx
+@@ -412,6 +412,8 @@ const SOURCE_LABELS = {
+     manual_adjust: 'Manual adjustment', manual_receipt: 'Manual receipt', receipt: 'Stock receipt',
+     pallet: 'Pallet', stock_document: 'Stock document', erp_sync: 'ERP sync',
+     reclassification: 'Reclassification',
++    // K Garden: stock history imported from production-pos (pos.kgarden.co.th).
++    pos_import: 'Imported from production-pos',
+ };
+ function movementSource(row) {
+     if (!row.source_type) return '—';
+-- 
+2.56.0
+
