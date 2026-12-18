@@ -6,7 +6,7 @@ runs (batches) and their steps on tablets, good / scrap with reasons, materials,
 API in the open core** (`/api/v1/erp/*`, `omk_` keys with scopes): import products, materials, BOMs,
 routings and work orders; read results with `?include=consumption,scrap,costs`; webhooks.
 
-Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg15` = patches 0001–0010; `-kg14` kept on ServerKG to roll back to).
+Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg16` = patches 0001–0011; `-kg15` kept on ServerKG to roll back to).
 
 ## Patches (apply to a v0.29.3 checkout, build with the upstream compose file)
 
@@ -22,6 +22,7 @@ Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg1
 | `0008-scrap-not-counted-as-made.patch` | Found in the hands-on test 2026-12-17: on the tablet the operator reports scrap on the order, then presses Done, which sends no quantity, and OpenMES counted the whole batch target as made (3 made with 1 scrapped → 3 posts in stock and in ERPNext). A batch finished without a quantity now counts its target less the scrap reported since the batch was made (order-level scrap is attributed to the completing step, so it counts once). Materials stay as allocated for the target: the scrapped piece used them. A quantity sent with the step (API) is kept as before. Scrap reported after Done: see 0009. |
 | `0009-late-scrap-lowers-made.patch` | Scrap reported on an order (no step) while none of its batches is open — after Done (tablet with 0010, API, mobile) or between two batches, which 0008 never claimed — is taken off the good quantity of the order's last finished batch and of the order — when that batch's count was implied (target less its scrap); a good quantity the operator entered (3 of 4) already left the scrap out and stays — and bound to that batch's last step, so it can no longer be changed or deleted. Not in transfer flow. The openmes-bridge writes the extra goods off in OpenBoxes (`openmes-<order>-p<n>r<written off>-scrap`, a Material Issue in ERPNext). The ERPNext Work Order keeps its submitted Manufacture, so its produced quantity is not lowered; stock and cost are. |
 | `0010-scrap-on-finished-orders.patch` | The tablet's order page shows the scrap Report button on a DONE order too (hidden only when CANCELLED), so a piece found bad after Done is reported where the operator works; 0009 takes it off the good quantity. The queue lists the 10 latest finished orders of the line. |
+| `0011-thai-everywhere.patch` | Thai on every screen (2026-12-18): `lang/th.json` 1098 → 4478 strings (the admin screens, settings, reports and every server message), Laravel's own messages in `lang/th/` (form validation, sign-in, pagination, password reset). 120 server flash messages, 6 validation/abort messages and 38 texts written straight into pages did not go through the translation at all ("Step completed." on the tablet); they do now. Translations batch-made against the existing glossary (ใบสั่งผลิต, รอบผลิต, สถานีงาน…), placeholders checked. |
 
 Settings (backend env): `KEYCLOAK_ISSUER` (browser address of the realm), `KEYCLOAK_INTERNAL_ISSUER` (as the
 server reaches it), `KEYCLOAK_CLIENT_ID=openmes`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_PROMPT` (default
