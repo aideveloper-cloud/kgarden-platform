@@ -7,7 +7,9 @@ OpenBoxes owns stock; services/openboxes-bridge mirrors OpenBoxes into ERPNext.
   python3 openmes_bridge.py masterdata   ERPNext items + default BOMs -> OpenMES products / materials / recipes
   python3 openmes_bridge.py orders       open ERPNext Work Orders -> OpenMES; stopped / cancelled ones cancelled
                                          (results also closes ERPNext Work Orders OpenMES finished, see close_finished)
-  python3 openmes_bridge.py results      what OpenMES made and used -> OpenBoxes (consumption + receipt)
+  python3 openmes_bridge.py results      what OpenMES made and used -> OpenBoxes (consumption + receipt), then stock
+  python3 openmes_bridge.py stock        OpenBoxes on-hand at the line depots -> OpenMES material stock (so its
+                                         "not enough material" warning tells the truth)
   python3 openmes_bridge.py once | run   all three, once / every OPENMES_BRIDGE_INTERVAL_SECS
 
 Results are posted as DIFFERENCES against what OpenBoxes already holds for the order, read back from
@@ -263,7 +265,7 @@ def iso(t):
 
 # ---------------------------------------------------------------- master data
 
-def masterdata(erp, mes):
+def masterdata(erp, mes, state):
     make, buy = groups("OPENMES_MAKE_GROUPS", "Products,Sub Assemblies"), groups("OPENMES_BUY_GROUPS", "Raw Material")
     items = erp.list("Item", ["item_code", "item_name", "item_group", "stock_uom", "disabled"],
                      [["is_stock_item", "=", 1], ["item_group", "in", make + buy]])
@@ -286,6 +288,7 @@ def masterdata(erp, mes):
     products = [{"code": i["item_code"], "name": i["item_name"], "unit_of_measure": unit(i["stock_uom"])}
                 for i in items if i["item_code"] in made]
     if materials:
+        state.data["materials"] = sorted(m["code"] for m in materials)   # for `stock`: one at no depot counts 0
         d = mes.report("materials", mes.call("POST", "/materials/import", {"materials": materials})[1])
         log.info("materials: %s new, %s updated, %s errors", d.get("imported"), d.get("updated"), len(d.get("errors", [])))
     if products:
@@ -479,6 +482,36 @@ def settle(o, ob):
     return n
 
 
+def stock(mes, ob, state):
+    """OpenBoxes on-hand at the production lines' depots -> OpenMES material stock (stock_quantity).
+
+    OpenBoxes holds the stock; OpenMES only checks an order's BOM against its own material stock, which nothing
+    else fills, so every order showed "not enough material". Sent every round for the materials `masterdata`
+    sent (nothing else, so nothing is created; an unchanged value writes nothing), so the count OpenMES lowers itself when a
+    batch consumes is set back to the truth once the bridge has posted that use to OpenBoxes. OpenMES keeps its
+    own reservations for running batches on top. A material at none of the depots counts 0."""
+    depots = {ob.depot_id(depot_of({"extra_data": {"fg_warehouse": wh}})) for wh in pairs(env("OPENMES_LINES", ""))} - {None}
+    if not depots:
+        return 0
+    st, d = ob.call("GET", "/api/generic/productAvailability?max=100000")
+    if st != 200:
+        raise RuntimeError(f"OpenBoxes stock not read: {st}")
+    on_hand = {c: 0 for c in state.data.get("materials", [])}
+    for r in d.get("data", []):
+        if (r.get("location") or {}).get("id") in depots and r.get("productCode") in on_hand:
+            on_hand[r["productCode"]] = on_hand.get(r["productCode"], 0) + (r.get("quantityOnHand") or 0)
+    factors = state.data.setdefault("ob_factor", {})
+    rows = []
+    for code, q in sorted(on_hand.items()):
+        if code not in factors:
+            factors[code] = ob.factor(code)
+        rows.append({"code": code, "stock_quantity": round(q / factors[code], 3)})
+    if not rows:
+        return 0
+    d = mes.report("stock", mes.call("POST", "/materials/import", {"materials": rows})[1])
+    return d.get("updated") or 0
+
+
 def pid_or_fail(ob, code):
     pid = ob.product_id(code)
     if not pid:
@@ -491,22 +524,25 @@ def pid_or_fail(ob, code):
 def main():
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    if cmd not in ("masterdata", "orders", "results", "once", "run"):
+    if cmd not in ("masterdata", "orders", "results", "stock", "once", "run"):
         sys.exit(__doc__)
     state = State(env("OPENMES_BRIDGE_STATE", "openmes-bridge-state.json"))
 
     def one_round():
         erp, mes = Erp(), Mes()
         if cmd in ("masterdata", "once", "run"):
-            masterdata(erp, mes)
+            masterdata(erp, mes, state)
         if cmd in ("orders", "once", "run"):
             orders(erp, mes, state)
+        ob = OpenBoxes()
         if cmd in ("results", "once", "run"):
-            p, w = results(mes, OpenBoxes(), state)
+            p, w = results(mes, ob, state)
             log.info("results: %d posted, %d waiting", p, w)
             c = close_finished(erp, state)
             if c:
                 log.info("work orders closed: %d", c)
+        if cmd in ("results", "stock", "once", "run"):
+            log.info("stock: %d OpenMES materials sent", stock(mes, ob, state))
         state.save()
 
     if cmd == "run":

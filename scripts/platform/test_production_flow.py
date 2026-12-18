@@ -252,6 +252,21 @@ after = on_hand(ob)
 R.check("late scrap before the bridge: OpenBoxes -4 pipes, -2 plates, +1 post",
         (before["RM-PIPE"] - after["RM-PIPE"], before["RM-PLATE"] - after["RM-PLATE"], after["FG-POST"] - before["FG-POST"]) == (4, 2, 1), f"{before} -> {after}")
 
+# 2f. OpenMES material stock follows OpenBoxes (its "not enough material" warning tells the truth)
+bridge("results")   # posts what is due, then sends the line depots' on-hand to OpenMES
+for _ in range(10):
+    st, _, raw = call(browser(), OM + "/api/auth/login", headers={"Accept": "application/json"},
+                      json_body={"username": "admin", "password": os.environ["OPENMES_ADMIN_PASSWORD"]})
+    if st != 429:
+        break
+    time.sleep(10)
+h = {"Authorization": f"Bearer {json.loads(raw)['data']['token']}", "Accept": "application/json"}
+mats = json.loads(call(browser(), OM + "/api/v1/materials?search=RM-P&per_page=50", headers=h)[2])
+mats = {m["code"]: float(m.get("stock_quantity") or 0) for m in (mats.get("data", mats) if isinstance(mats, dict) else mats)}
+have = on_hand(ob)
+R.check("OpenMES material stock = OpenBoxes on hand at the line (pipes, plates)",
+        (mats.get("RM-PIPE"), mats.get("RM-PLATE")) == (float(have["RM-PIPE"]), float(have["RM-PLATE"])), (mats, have))
+
 # 3. shortage: a second order uses more than is on hand -> refused, nothing half-posted, retried later
 wo2 = work_order(50)
 bridge("orders")
