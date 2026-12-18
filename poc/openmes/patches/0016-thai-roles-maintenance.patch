@@ -1,0 +1,127 @@
+From 6c6ae37011e310dacd1c1700bededb75f161d2c9 Mon Sep 17 00:00:00 2001
+From: anthovai <anthovai.klowns@gmail.com>
+Date: Fri, 18 Dec 2026 11:45:46 +0700
+Subject: [PATCH] K Garden 0016: role names, maintenance types and frequencies
+ in Thai
+
+The users list and form, the access-rights table headers and the
+maintenance event and schedule lists printed stored values as they are
+(Admin, corrective, monthly); they now go through __().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backend/lang/th.json                                 | 12 +++++++++++-
+ .../js/Pages/admin/maintenance-events/Index.jsx      |  2 +-
+ .../js/Pages/admin/maintenance-schedules/Index.jsx   |  2 +-
+ backend/resources/js/Pages/admin/users/Index.jsx     |  2 +-
+ backend/resources/js/Pages/admin/users/UserForm.jsx  |  2 +-
+ backend/resources/js/Pages/settings/Access.jsx       |  6 +++---
+ 6 files changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/backend/lang/th.json b/backend/lang/th.json
+index 783cc43..1a023c9 100644
+--- a/backend/lang/th.json
++++ b/backend/lang/th.json
+@@ -7634,5 +7634,15 @@
+     "Machine stopped (auto)": "เครื่องหยุด (อัตโนมัติ)",
+     "Machine waiting (auto)": "เครื่องรอ (อัตโนมัติ)",
+     "Machine cleaning (auto)": "เครื่องทำความสะอาด (อัตโนมัติ)",
+-    "Machine maintenance (auto)": "เครื่องซ่อมบำรุง (อัตโนมัติ)"
++    "Machine maintenance (auto)": "เครื่องซ่อมบำรุง (อัตโนมัติ)",
++    "inspection": "ตรวจสอบ",
++    "corrective": "ซ่อมแก้ไข",
++    "preventive": "ป้องกัน",
++    "weekly": "รายสัปดาห์",
++    "monthly": "รายเดือน",
++    "quarterly": "รายไตรมาส",
++    "daily": "รายวัน",
++    "yearly": "รายปี",
++    "WorkOrder": "ใบสั่งผลิต",
++    "Issues and scrap reason codes.": "รหัสปัญหาและสาเหตุของเสีย"
+ }
+diff --git a/backend/resources/js/Pages/admin/maintenance-events/Index.jsx b/backend/resources/js/Pages/admin/maintenance-events/Index.jsx
+index 9291c6c..e2be787 100644
+--- a/backend/resources/js/Pages/admin/maintenance-events/Index.jsx
++++ b/backend/resources/js/Pages/admin/maintenance-events/Index.jsx
+@@ -28,7 +28,7 @@ export default function MaintenanceEventsIndex() {
+ 
+     const columns = [
+         { key: 'title', label: __('Title'), className: 'font-medium text-om-ink', filter: 'text' },
+-        { key: 'event_type', label: __('Type'), className: 'text-om-muted' },
++        { key: 'event_type', label: __('Type'), className: 'text-om-muted', value: (r) => __(r.event_type), render: (r) => __(r.event_type) },
+         {
+             key: 'target',
+             label: __('Target'),
+diff --git a/backend/resources/js/Pages/admin/maintenance-schedules/Index.jsx b/backend/resources/js/Pages/admin/maintenance-schedules/Index.jsx
+index 8f8a3e5..2aedc02 100644
+--- a/backend/resources/js/Pages/admin/maintenance-schedules/Index.jsx
++++ b/backend/resources/js/Pages/admin/maintenance-schedules/Index.jsx
+@@ -24,7 +24,7 @@ export default function MaintenanceSchedulesIndex() {
+             value: (r) => toolNames[r.tool_id] ?? lineNames[r.line_id] ?? workstationNames[r.workstation_id] ?? '—',
+             render: (r) => toolNames[r.tool_id] ?? lineNames[r.line_id] ?? workstationNames[r.workstation_id] ?? '—',
+         },
+-        { key: 'frequency', label: __('Frequency'), className: 'text-om-muted' },
++        { key: 'frequency', label: __('Frequency'), className: 'text-om-muted', value: (r) => __(r.frequency), render: (r) => __(r.frequency) },
+         { key: 'interval_value', label: __('Every'), className: 'text-om-muted' },
+         {
+             key: 'next_due_at', filter: 'date',
+diff --git a/backend/resources/js/Pages/admin/users/Index.jsx b/backend/resources/js/Pages/admin/users/Index.jsx
+index 23f9f7b..c766aaf 100644
+--- a/backend/resources/js/Pages/admin/users/Index.jsx
++++ b/backend/resources/js/Pages/admin/users/Index.jsx
+@@ -39,7 +39,7 @@ export default function UsersIndex({ initiallyCreating = false }) {
+            
+             render: (r) => r.account_type === 'workstation'
+                 ? (workstationNames[r.workstation_id] ?? '—')
+-                : (userRoles[r.id] ?? '—'),
++                : (userRoles[r.id] ? __(userRoles[r.id]) : '—'),
+         },
+         {
+             key: 'worker_id',
+diff --git a/backend/resources/js/Pages/admin/users/UserForm.jsx b/backend/resources/js/Pages/admin/users/UserForm.jsx
+index 78a4b24..4d92517 100644
+--- a/backend/resources/js/Pages/admin/users/UserForm.jsx
++++ b/backend/resources/js/Pages/admin/users/UserForm.jsx
+@@ -118,7 +118,7 @@ export default function UserForm({ form, roles = [], workstations = [], crews =
+             {isUser ? (
+                 <Field label={__("Role")} error={errors.role} required>
+                     <Dropdown
+-                        options={roles.map((r) => ({ value: String(r), label: r }))}
++                        options={roles.map((r) => ({ value: String(r), label: __(r) }))}
+                         value={data.role == null ? '' : String(data.role)}
+                         onChange={(v) => setData('role', v)}
+                         placeholder={__("— Select role —")}
+diff --git a/backend/resources/js/Pages/settings/Access.jsx b/backend/resources/js/Pages/settings/Access.jsx
+index 477b420..997e153 100644
+--- a/backend/resources/js/Pages/settings/Access.jsx
++++ b/backend/resources/js/Pages/settings/Access.jsx
+@@ -63,7 +63,7 @@ export default function Access() {
+                                     key={role}
+                                     className="whitespace-nowrap px-3 py-2 text-center font-mono text-[9px] font-medium uppercase tracking-[0.1em] text-om-faint"
+                                 >
+-                                    {role}
++                                    {__(role)}
+                                     {role === lockedRole && (
+                                         <span className="block text-[9px] font-normal normal-case tracking-normal text-om-faintest">
+                                             {__('full')}
+@@ -114,7 +114,7 @@ export default function Access() {
+                                                         checked={isChecked('grants', role, grant.key)}
+                                                         disabled={role === lockedRole}
+                                                         onChange={() => toggle('grants', role, grant.key)}
+-                                                        aria-label={`${__(grant.label)} — ${role}`}
++                                                        aria-label={`${__(grant.label)} — ${__(role)}`}
+                                                     />
+                                                 </span>
+                                             </td>
+@@ -146,7 +146,7 @@ export default function Access() {
+                                                             checked={held}
+                                                             disabled
+                                                             onChange={() => {}}
+-                                                            aria-label={`${__(ability.label)} — ${role}`}
++                                                            aria-label={`${__(ability.label)} — ${__(role)}`}
+                                                         />
+                                                     </span>
+                                                 </td>
+-- 
+2.56.0
+

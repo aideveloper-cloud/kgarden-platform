@@ -1,0 +1,97 @@
+From af20fb98e31c51c00b64bd9029e83d48ad56f736 Mon Sep 17 00:00:00 2001
+From: anthovai <anthovai.klowns@gmail.com>
+Date: Fri, 18 Dec 2026 11:40:21 +0700
+Subject: [PATCH] K Garden 0015: start-up seeders keep renamed reference data
+
+The container seeds reference data on every start. Line statuses and view
+templates were matched on their English name and material types had their
+name overwritten, so renaming them (into Thai) added a second English set or
+undid the rename at the next restart. They now only insert what is missing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backend/database/seeders/IssueTypesSeeder.php    |  9 +++++----
+ backend/database/seeders/LineStatusSeeder.php    |  6 ++++++
+ backend/database/seeders/MaterialTypesSeeder.php | 11 +++++++----
+ backend/database/seeders/ViewTemplateSeeder.php  |  6 ++++++
+ 4 files changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/backend/database/seeders/IssueTypesSeeder.php b/backend/database/seeders/IssueTypesSeeder.php
+index 13030d3..5167a11 100644
+--- a/backend/database/seeders/IssueTypesSeeder.php
++++ b/backend/database/seeders/IssueTypesSeeder.php
+@@ -93,10 +93,11 @@ public function run(): void
+         ];
+ 
+         foreach ($issueTypes as $issueType) {
+-            DB::table('issue_types')->updateOrInsert(
+-                ['code' => $issueType['code']],
+-                $issueType
+-            );
++            // K Garden: insert a missing type only; never overwrite a name or
++            // an on/off switch changed after install.
++            if (! DB::table('issue_types')->where('code', $issueType['code'])->exists()) {
++                DB::table('issue_types')->insert($issueType + ['created_at' => now(), 'updated_at' => now()]);
++            }
+         }
+     }
+ }
+diff --git a/backend/database/seeders/LineStatusSeeder.php b/backend/database/seeders/LineStatusSeeder.php
+index 363cd7a..a40e3e9 100644
+--- a/backend/database/seeders/LineStatusSeeder.php
++++ b/backend/database/seeders/LineStatusSeeder.php
+@@ -9,6 +9,12 @@ class LineStatusSeeder extends Seeder
+ {
+     public function run(): void
+     {
++        // K Garden: the global statuses may have been renamed (e.g. into Thai);
++        // matching on the English name would add a second set on every start.
++        if (LineStatus::whereNull('line_id')->exists()) {
++            return;
++        }
++
+         $defaults = [
+             ['name' => 'Todo',        'color' => '#6B7280', 'sort_order' => 1, 'is_default' => true,  'is_done_status' => false],
+             ['name' => 'In Progress', 'color' => '#3B82F6', 'sort_order' => 2, 'is_default' => false, 'is_done_status' => false],
+diff --git a/backend/database/seeders/MaterialTypesSeeder.php b/backend/database/seeders/MaterialTypesSeeder.php
+index a13603d..9e76953 100644
+--- a/backend/database/seeders/MaterialTypesSeeder.php
++++ b/backend/database/seeders/MaterialTypesSeeder.php
+@@ -17,10 +17,13 @@ public function run(): void
+         ];
+ 
+         foreach ($types as $type) {
+-            DB::table('material_types')->updateOrInsert(
+-                ['code' => $type['code'], 'tenant_id' => null],
+-                $type
+-            );
++            // K Garden: insert a missing type only; never overwrite a name
++            // that was changed after install (e.g. into Thai).
++            $exists = DB::table('material_types')
++                ->where('code', $type['code'])->whereNull('tenant_id')->exists();
++            if (! $exists) {
++                DB::table('material_types')->insert($type + ['tenant_id' => null]);
++            }
+         }
+     }
+ }
+diff --git a/backend/database/seeders/ViewTemplateSeeder.php b/backend/database/seeders/ViewTemplateSeeder.php
+index 149ee1b..d417861 100644
+--- a/backend/database/seeders/ViewTemplateSeeder.php
++++ b/backend/database/seeders/ViewTemplateSeeder.php
+@@ -9,6 +9,12 @@ class ViewTemplateSeeder extends Seeder
+ {
+     public function run(): void
+     {
++        // K Garden: templates may have been renamed; matching on the English
++        // name would add them again on every start.
++        if (ViewTemplate::query()->exists()) {
++            return;
++        }
++
+         ViewTemplate::updateOrCreate(
+             ['name' => 'Simple'],
+             [
+-- 
+2.56.0
+
