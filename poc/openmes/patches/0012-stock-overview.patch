@@ -1,0 +1,376 @@
+From 340e4674dfc67b0d732734a5e389853a5cd2efb4 Mon Sep 17 00:00:00 2001
+From: anthovai <anthovai.klowns@gmail.com>
+Date: Fri, 18 Dec 2026 10:52:21 +0700
+Subject: [PATCH] K Garden 0012: stock overview page (per-warehouse stock and
+ recent movements)
+
+The view the factory used in production-pos (pos.kgarden.co.th/dashboard):
+one card per warehouse, today's receipts/issues, out-of-stock materials and
+the latest stock movements. Read-only; under Warehouses > Stock overview,
+access tab 'materials'.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Web/Admin/StockOverviewController.php     | 117 ++++++++++++++
+ backend/app/Support/TabRegistry.php           |   2 +
+ backend/lang/th.json                          |  20 ++-
+ .../js/Pages/admin/stock-overview/Index.jsx   | 149 ++++++++++++++++++
+ backend/resources/js/layouts/adminNav.js      |   4 +-
+ backend/routes/web.php                        |   3 +
+ 6 files changed, 293 insertions(+), 2 deletions(-)
+ create mode 100644 backend/app/Http/Controllers/Web/Admin/StockOverviewController.php
+ create mode 100644 backend/resources/js/Pages/admin/stock-overview/Index.jsx
+
+diff --git a/backend/app/Http/Controllers/Web/Admin/StockOverviewController.php b/backend/app/Http/Controllers/Web/Admin/StockOverviewController.php
+new file mode 100644
+index 0000000..990754c
+--- /dev/null
++++ b/backend/app/Http/Controllers/Web/Admin/StockOverviewController.php
+@@ -0,0 +1,117 @@
++<?php
++
++namespace App\Http\Controllers\Web\Admin;
++
++use App\Http\Controllers\Controller;
++use App\Models\Material;
++use App\Models\StockMovement;
++use App\Models\Warehouse;
++use App\Models\WarehouseStock;
++use Illuminate\Http\Request;
++use Illuminate\Support\Facades\DB;
++use Inertia\Inertia;
++
++/**
++ * K Garden: one page with stock per warehouse and the latest movements, the view the
++ * factory used in production-pos (pos.kgarden.co.th/dashboard). Reads the warehouse
++ * balances and the stock movement ledger; changes nothing.
++ */
++class StockOverviewController extends Controller
++{
++    public function index(Request $request)
++    {
++        $validated = $request->validate([
++            'warehouse_id' => ['nullable', 'integer', 'exists:warehouses,id'],
++        ]);
++        $warehouseId = isset($validated['warehouse_id']) ? (int) $validated['warehouse_id'] : null;
++        $today = today();
++
++        $warehouses = Warehouse::where('is_active', true)->orderBy('code')->get(['id', 'code', 'name']);
++
++        $balances = WarehouseStock::query()
++            ->whereNotNull('material_id')
++            ->select('warehouse_id', DB::raw('count(distinct material_id) filter (where quantity > 0) as skus'), DB::raw('sum(quantity) as qty'))
++            ->groupBy('warehouse_id')
++            ->get()
++            ->keyBy('warehouse_id');
++
++        $byUnit = WarehouseStock::query()
++            ->whereNotNull('material_id')
++            ->where('quantity', '>', 0)
++            ->select('warehouse_id', 'unit_of_measure', DB::raw('sum(quantity) as qty'))
++            ->groupBy('warehouse_id', 'unit_of_measure')
++            ->get()
++            ->groupBy('warehouse_id');
++
++        $movesToday = StockMovement::query()
++            ->where('performed_at', '>=', $today)
++            ->select('warehouse_id', DB::raw('count(*) as n'))
++            ->groupBy('warehouse_id')
++            ->pluck('n', 'warehouse_id');
++
++        $cards = $warehouses->map(fn (Warehouse $w) => [
++            'id' => $w->id,
++            'code' => $w->code,
++            'name' => $w->name,
++            'skus' => (int) ($balances[$w->id]->skus ?? 0),
++            'qty' => (float) ($balances[$w->id]->qty ?? 0),
++            'units' => ($byUnit[$w->id] ?? collect())
++                ->map(fn ($r) => ['unit' => $r->unit_of_measure, 'qty' => (float) $r->qty])
++                ->values(),
++            'moves_today' => (int) ($movesToday[$w->id] ?? 0),
++        ]);
++
++        $todayRows = StockMovement::query()
++            ->where('performed_at', '>=', $today)
++            ->select(
++                DB::raw("sum(case when quantity > 0 then quantity else 0 end) as qty_in"),
++                DB::raw('count(*) filter (where quantity > 0) as n_in'),
++                DB::raw("sum(case when quantity < 0 then -quantity else 0 end) as qty_out"),
++                DB::raw('count(*) filter (where quantity < 0) as n_out'),
++            )
++            ->first();
++
++        // Active materials with nothing left in any warehouse that holds stock rows.
++        $stocked = WarehouseStock::whereNotNull('material_id')->select('material_id')->distinct();
++        $outOfStock = Material::query()
++            ->where('is_active', true)
++            ->whereIn('id', $stocked)
++            ->whereNotIn('id', WarehouseStock::whereNotNull('material_id')->where('quantity', '>', 0)->select('material_id'))
++            ->orderBy('code')
++            ->get(['id', 'code', 'name']);
++
++        $recent = StockMovement::query()
++            ->with(['material:id,code,name,unit_of_measure', 'warehouse:id,code,name'])
++            ->when($warehouseId, fn ($q) => $q->where('warehouse_id', $warehouseId))
++            ->orderByDesc('performed_at')
++            ->orderByDesc('id')
++            ->limit(100)
++            ->get()
++            ->map(fn (StockMovement $m) => [
++                'id' => $m->id,
++                'at' => optional($m->performed_at)->toIso8601String(),
++                'type' => $m->movement_type,
++                'code' => $m->material?->code,
++                'name' => $m->material?->name,
++                'warehouse' => $m->warehouse?->name,
++                'qty' => (float) $m->quantity,
++                'unit' => $m->material?->unit_of_measure,
++                'balance_after' => $m->balance_after !== null ? (float) $m->balance_after : null,
++                'reason' => $m->reason,
++            ]);
++
++        return Inertia::render('admin/stock-overview/Index', [
++            'date' => $today->toDateString(),
++            'warehouses' => $cards,
++            'warehouseId' => $warehouseId,
++            'today' => [
++                'qty_in' => (float) ($todayRows->qty_in ?? 0),
++                'n_in' => (int) ($todayRows->n_in ?? 0),
++                'qty_out' => (float) ($todayRows->qty_out ?? 0),
++                'n_out' => (int) ($todayRows->n_out ?? 0),
++            ],
++            'outOfStock' => $outOfStock,
++            'recent' => $recent,
++        ]);
++    }
++}
+diff --git a/backend/app/Support/TabRegistry.php b/backend/app/Support/TabRegistry.php
+index 85661d6..b4cc16b 100644
+--- a/backend/app/Support/TabRegistry.php
++++ b/backend/app/Support/TabRegistry.php
+@@ -60,6 +60,8 @@ class TabRegistry
+         // Material master + tracing (render under the Production nav group).
+         'materials' => ['label' => 'Materials & tracing', 'prefixes' => [
+             '/admin/materials', '/admin/material-lots', '/admin/traceability',
++            // K Garden: the stock overview (production-pos dashboard).
++            '/admin/stock-overview',
+         ]],
+         // Product engineering data (render under the Production nav group).
+         'product_engineering' => ['label' => 'Product engineering', 'prefixes' => [
+diff --git a/backend/lang/th.json b/backend/lang/th.json
+index 55567d4..1753bf6 100644
+--- a/backend/lang/th.json
++++ b/backend/lang/th.json
+@@ -4474,5 +4474,23 @@
+     "hours/week": "ชั่วโมง/สัปดาห์",
+     "semi-finished": "กึ่งสำเร็จรูป",
+     "seconds...": "วินาที...",
+-    "directory.": "(โฟลเดอร์)"
++    "directory.": "(โฟลเดอร์)",
++    "Stock receipt": "รับเข้า",
++    "Stock issue": "ตัดออก/เบิก",
++    "Adjustment": "ปรับยอด",
++    "Allocation": "จองวัตถุดิบ",
++    "Warehouse": "คลัง",
++    "Balance after": "คงเหลือหลังรายการ",
++    "Note": "หมายเหตุ",
++    "Stock overview": "ภาพรวมคลัง",
++    "All warehouses — stock on hand and movements": "ทุกคลัง — ยอดคงเหลือและการเคลื่อนไหว",
++    "Issued": "ตัดออก",
++    ":count entries": ":count รายการ",
++    "Out of stock": "หมดสต็อก",
++    "Nothing is out of stock": "ไม่มีรายการหมด",
++    "Materials in stock": "รายการที่มีของ",
++    "Movements today": "เคลื่อนไหววันนี้",
++    "Recent movements": "การเคลื่อนไหวล่าสุด",
++    "Show all warehouses": "แสดงทุกคลัง",
++    "No movements yet.": "ยังไม่มีการเคลื่อนไหว"
+ }
+diff --git a/backend/resources/js/Pages/admin/stock-overview/Index.jsx b/backend/resources/js/Pages/admin/stock-overview/Index.jsx
+new file mode 100644
+index 0000000..ea48fbf
+--- /dev/null
++++ b/backend/resources/js/Pages/admin/stock-overview/Index.jsx
+@@ -0,0 +1,149 @@
++import { Head, Link, router, usePage } from '@inertiajs/react';
++import AppDataTable from '../../../components/AppDataTable';
++import AppLayout from '../../../layouts/AppLayout';
++import { __ } from '../../../lib/i18n';
++
++// K Garden: stock per warehouse and the latest movements — the view the factory used
++// in production-pos (pos.kgarden.co.th/dashboard).
++
++const num = (v) => Number(v ?? 0);
++const fmt = (v) => num(v).toLocaleString(undefined, { maximumFractionDigits: 2 });
++const when = (iso) => (iso ? new Date(iso).toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' }) : '—');
++
++const typeLabels = () => ({
++    receipt: __('Stock receipt'),
++    consume: __('Stock issue'),
++    adjustment: __('Adjustment'),
++    transfer: __('Transfer'),
++    scrap: __('Scrap'),
++    return: __('Return'),
++    allocation: __('Allocation'),
++    reclassify: __('Reclassify'),
++});
++
++export default function StockOverviewIndex() {
++    const {
++        date, warehouses = [], warehouseId = null,
++        today = { qty_in: 0, n_in: 0, qty_out: 0, n_out: 0 },
++        outOfStock = [], recent = [],
++    } = usePage().props;
++    const types = typeLabels();
++
++    const filter = (id) => router.get('/admin/stock-overview', id ? { warehouse_id: id } : {}, { preserveState: false });
++
++    const columns = [
++        { id: 'at', accessorKey: 'at', header: __('When'), cell: ({ row }) => <span className="whitespace-nowrap tabular-nums text-om-muted">{when(row.original.at)}</span> },
++        { id: 'type', accessorFn: (r) => types[r.type] ?? r.type, header: __('Type'), cell: ({ row }) => <TypeBadge type={row.original.type} label={types[row.original.type] ?? row.original.type} /> },
++        { id: 'code', accessorKey: 'code', header: __('Material'), cell: ({ row }) => (
++            <div>
++                <div className="font-mono text-[12.5px] text-om-ink">{row.original.code}</div>
++                <div className="text-om-muted text-[12.5px]">{row.original.name}</div>
++            </div>
++        ) },
++        { id: 'warehouse', accessorKey: 'warehouse', header: __('Warehouse') },
++        { id: 'qty', accessorFn: (r) => num(r.qty), header: __('Quantity'), cell: ({ row }) => (
++            <span className={`tabular-nums font-medium ${num(row.original.qty) < 0 ? 'text-red-600' : 'text-emerald-700'}`}>
++                {num(row.original.qty) > 0 ? '+' : ''}{fmt(row.original.qty)} {row.original.unit}
++            </span>
++        ), meta: { align: 'right' } },
++        { id: 'balance_after', accessorFn: (r) => num(r.balance_after), header: __('Balance after'), cell: ({ row }) => <span className="tabular-nums text-om-muted">{row.original.balance_after == null ? '—' : fmt(row.original.balance_after)}</span>, meta: { align: 'right' } },
++        { id: 'reason', accessorKey: 'reason', header: __('Note'), cell: ({ row }) => <span className="text-om-muted text-[12.5px]">{row.original.reason}</span> },
++    ];
++
++    return (
++        <>
++            <Head title={__('Stock overview')} />
++            <div className="max-w-7xl mx-auto space-y-6">
++                <div>
++                    <h1 className="text-[26px] font-semibold tracking-[-0.02em] text-om-ink">{__('Stock overview')}</h1>
++                    <p className="text-om-muted mt-1 text-sm">{__('All warehouses — stock on hand and movements')}</p>
++                </div>
++
++                <div className="bg-om-card border border-om-line rounded-om-sm p-5">
++                    <p className="text-sm text-om-muted mb-3">{__('Today')} · {date}</p>
++                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
++                        <Kpi label={__('Received')} value={fmt(today.qty_in)} sub={__(':count entries', { count: today.n_in })} />
++                        <Kpi label={__('Issued')} value={fmt(today.qty_out)} sub={__(':count entries', { count: today.n_out })} />
++                        <Kpi label={__('Out of stock')} value={outOfStock.length} sub={outOfStock.slice(0, 4).map((m) => m.code).join(' · ') || __('Nothing is out of stock')} />
++                    </div>
++                </div>
++
++                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
++                    {warehouses.map((w) => (
++                        <button
++                            key={w.id}
++                            type="button"
++                            onClick={() => filter(warehouseId === w.id ? null : w.id)}
++                            className={`text-left bg-om-card border rounded-om-sm p-5 hover:border-om-accent transition ${warehouseId === w.id ? 'border-om-accent ring-1 ring-om-accent' : 'border-om-line'}`}
++                        >
++                            <p className="font-semibold text-om-ink">{w.name}</p>
++                            <p className="font-mono text-xs text-om-muted mb-3">{w.code}</p>
++                            <dl className="grid grid-cols-2 gap-y-1.5 text-sm">
++                                <dt className="text-om-muted">{__('Materials in stock')}</dt>
++                                <dd className="text-right tabular-nums text-om-ink">{w.skus}</dd>
++                                {w.units.map((u) => (
++                                    <Fragment2 key={u.unit} label={u.unit} value={fmt(u.qty)} />
++                                ))}
++                                <dt className="text-om-muted">{__('Movements today')}</dt>
++                                <dd className="text-right tabular-nums text-om-ink">{w.moves_today}</dd>
++                            </dl>
++                        </button>
++                    ))}
++                </div>
++
++                {outOfStock.length > 0 && (
++                    <div className="bg-om-card border border-om-line rounded-om-sm p-5">
++                        <h2 className="text-lg font-semibold text-om-ink mb-3">{__('Out of stock')} ({outOfStock.length})</h2>
++                        <div className="flex flex-wrap gap-2">
++                            {outOfStock.map((m) => (
++                                <Link key={m.id} href={`/admin/materials/${m.id}`} className="text-[12.5px] px-2 py-1 rounded bg-red-50 text-red-700 border border-red-100 hover:underline">
++                                    <span className="font-mono">{m.code}</span> {m.name}
++                                </Link>
++                            ))}
++                        </div>
++                    </div>
++                )}
++
++                <div className="bg-om-card border border-om-line rounded-om-sm p-5">
++                    <div className="flex items-center justify-between mb-4">
++                        <h2 className="text-lg font-semibold text-om-ink">{__('Recent movements')}</h2>
++                        {warehouseId && (
++                            <button type="button" onClick={() => filter(null)} className="text-[12.5px] text-om-accent hover:underline">
++                                {__('Show all warehouses')}
++                            </button>
++                        )}
++                    </div>
++                    {recent.length === 0
++                        ? <p className="text-om-muted text-center py-8">{__('No movements yet.')}</p>
++                        : <AppDataTable columns={columns} data={recent} />}
++                </div>
++            </div>
++        </>
++    );
++}
++
++StockOverviewIndex.layout = (page) => <AppLayout>{page}</AppLayout>;
++
++function Fragment2({ label, value }) {
++    return (
++        <>
++            <dt className="text-om-muted">{__('Total')} ({label})</dt>
++            <dd className="text-right tabular-nums text-om-ink">{value}</dd>
++        </>
++    );
++}
++
++function TypeBadge({ type, label }) {
++    const tone = type === 'receipt' ? 'bg-emerald-50 text-emerald-700' : type === 'consume' ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-slate-700';
++    return <span className={`text-[12px] px-2 py-0.5 rounded ${tone}`}>{label}</span>;
++}
++
++function Kpi({ label, value, sub }) {
++    return (
++        <div className="border border-om-line rounded-om-sm p-4">
++            <p className="text-sm text-om-muted">{label}</p>
++            <p className="text-2xl font-bold text-om-ink truncate" title={String(value)}>{value}</p>
++            {sub && <p className="text-xs text-om-muted mt-0.5 truncate" title={String(sub)}>{sub}</p>}
++        </div>
++    );
++}
+diff --git a/backend/resources/js/layouts/adminNav.js b/backend/resources/js/layouts/adminNav.js
+index 9374a07..0ca7b35 100644
+--- a/backend/resources/js/layouts/adminNav.js
++++ b/backend/resources/js/layouts/adminNav.js
+@@ -204,8 +204,10 @@ export const ADMIN_GROUPS = [
+         lucide: 'warehouse',
+         // The stock screens themselves ship as a module; what stays here is
+         // the material catalogue, which production needs on its own.
+-        match: ['/admin/materials', '/admin/material-types', '/admin/material-lots', '/admin/pallets'],
++        match: ['/admin/stock-overview', '/admin/materials', '/admin/material-types', '/admin/material-lots', '/admin/pallets'],
+         children: [
++            // K Garden: stock per warehouse and the latest movements (the production-pos dashboard).
++            { label: 'Stock overview', href: '/admin/stock-overview', match: ['/admin/stock-overview'], tab: 'materials', lucide: 'chart-column' },
+             { label: 'Materials', href: '/admin/materials', match: ['/admin/materials'], tab: 'materials', lucide: 'boxes' },
+             { label: 'Material Types', href: '/admin/material-types', match: ['/admin/material-types'], tab: 'materials', lucide: 'tag' },
+             { label: 'Material Lots', href: '/admin/material-lots', match: ['/admin/material-lots'], tab: 'materials', lucide: 'layers' },
+diff --git a/backend/routes/web.php b/backend/routes/web.php
+index 6c26013..fc88920 100644
+--- a/backend/routes/web.php
++++ b/backend/routes/web.php
+@@ -931,6 +931,9 @@ function registerImportRoutes(): void
+         // generates (material releases, product receipts). Gated by the
+         // `warehouse` module via the tab.access middleware on this group.
+ 
++        // K Garden: stock per warehouse and the latest movements (the production-pos dashboard).
++        Route::get('/stock-overview', [\App\Http\Controllers\Web\Admin\StockOverviewController::class, 'index'])->name('stock-overview.index');
++
+         // ── Gate 6: Costing ───────────────────────────────────────────────────
+         // Cost Sources
+         Route::resource('cost-sources', CostSourceController::class)->except(['show']);
+-- 
+2.56.0
+

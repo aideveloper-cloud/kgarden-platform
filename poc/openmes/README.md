@@ -6,7 +6,7 @@ runs (batches) and their steps on tablets, good / scrap with reasons, materials,
 API in the open core** (`/api/v1/erp/*`, `omk_` keys with scopes): import products, materials, BOMs,
 routings and work orders; read results with `?include=consumption,scrap,costs`; webhooks.
 
-Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg16` = patches 0001–0011; `-kg15` kept on ServerKG to roll back to).
+Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg16` = patches 0001–0011 on ServerKG, `-kg15` kept to roll back to; `0.29.3-kg17` = patches 0001–0012 on KB-PC-07, `-kg13` kept).
 
 ## Patches (apply to a v0.29.3 checkout, build with the upstream compose file)
 
@@ -23,6 +23,7 @@ Tested version: **v0.29.3** (published image tag `0.29.3`; our build `0.29.3-kg1
 | `0009-late-scrap-lowers-made.patch` | Scrap reported on an order (no step) while none of its batches is open — after Done (tablet with 0010, API, mobile) or between two batches, which 0008 never claimed — is taken off the good quantity of the order's last finished batch and of the order — when that batch's count was implied (target less its scrap); a good quantity the operator entered (3 of 4) already left the scrap out and stays — and bound to that batch's last step, so it can no longer be changed or deleted. Not in transfer flow. The openmes-bridge writes the extra goods off in OpenBoxes (`openmes-<order>-p<n>r<written off>-scrap`, a Material Issue in ERPNext). The ERPNext Work Order keeps its submitted Manufacture, so its produced quantity is not lowered; stock and cost are. |
 | `0010-scrap-on-finished-orders.patch` | The tablet's order page shows the scrap Report button on a DONE order too (hidden only when CANCELLED), so a piece found bad after Done is reported where the operator works; 0009 takes it off the good quantity. The queue lists the 10 latest finished orders of the line. |
 | `0011-thai-everywhere.patch` | Thai on every screen (2026-12-18): `lang/th.json` 1098 → 4478 strings (the admin screens, settings, reports and every server message), Laravel's own messages in `lang/th/` (form validation, sign-in, pagination, password reset). 120 server flash messages, 6 validation/abort messages and 38 texts written straight into pages did not go through the translation at all ("Step completed." on the tablet); they do now. Translations batch-made against the existing glossary (ใบสั่งผลิต, รอบผลิต, สถานีงาน…), placeholders checked. |
+| `0012-stock-overview.patch` | Warehouses > ภาพรวมคลัง (`/admin/stock-overview`, access tab `materials`), the view the factory used in production-pos (pos.kgarden.co.th/dashboard): a card per warehouse (materials in stock, totals per unit, movements today), today's receipts/issues, out-of-stock materials and the latest 100 stock movements, filterable by warehouse. Read-only. Data: `import/pos-import.php` (2026-12-18). |
 
 Settings (backend env): `KEYCLOAK_ISSUER` (browser address of the realm), `KEYCLOAK_INTERNAL_ISSUER` (as the
 server reaches it), `KEYCLOAK_CLIENT_ID=openmes`, `KEYCLOAK_CLIENT_SECRET`, `KEYCLOAK_PROMPT` (default
@@ -87,3 +88,13 @@ first start, before the migrations create it).
   order still `PENDING` after production — check.
 * Accounts: the access sync should create OpenMES users (username = employee code) for ทีมผลิต.
 * Thai for the admin / supervisor screens (≈2,100 more strings).
+
+## production-pos import (KB-PC-07, 2026-12-18)
+
+`import/pos-import.php` loads a one-off snapshot of production-pos (pos.kgarden.co.th, read through a signed-in browser) into
+OpenMES: 4 warehouses (`WH-*`, kind raw material), 97 raw materials (`external_system` = `production-pos`, pos group / Spoolman /
+standard weight in `extra_data`), per-warehouse balances (`warehouse_stocks`, total 35,460 = the pos ledger) and the 365 pos stock
+ledger rows as `stock_movements` history (`source_type` = `pos_import`, `source_id` = pos ledger id). Re-runnable. The data file
+(real stock) is not in the repo. The balances export of pos misses rows whose product moved warehouse (RM-W32-W, RM-W38-W at
+WH-DECHA-MESH): take balances from the per-warehouse columns of the materials export. Run with
+`php artisan tinker --execute="$(cat pos-import.php)"` and the data at `/tmp/pos-20261218.txt`.
