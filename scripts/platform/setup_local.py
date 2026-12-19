@@ -28,6 +28,7 @@ PEOPLE = [  # (email, employee code, [(app, role)]) - the Keycloak test realm ha
     ("nobody@example.com", "t0003", [("OPENBOXES", "operator")]),           # no ERPNext role: home page only
     ("t0002.production@kgarden.test", "t0002", [("OPENMES", "operator")]),  # production team
     ("admin.test@example.com", "t0009", "superadmin"),                     # sees everything (KC_ADMIN_TEST_PASSWORD)
+    ("sales.test@example.com", "t0006", [("CRM", "sales")], "ทีมขาย"),     # KGF-CRM sales (KC_SALES_TEST_PASSWORD)
 ]
 
 
@@ -73,12 +74,15 @@ def main():
         from frappe.installer import update_site_config
         update_site_config("kg_openboxes", {"url": bridge["OPENBOXES_URL"], "username": bridge["OPENBOXES_USERNAME"],
                                             "password": bridge["OPENBOXES_PASSWORD"]})
-    for email, code, apps in PEOPLE:
+    for email, code, apps, *team in PEOPLE:
         u = frappe.get_doc("User", email) if frappe.db.exists("User", email) else frappe.new_doc("User")
         if u.is_new():
             u.email, u.first_name, u.send_welcome_email = email, "Test " + code, 0
         u.kg_employee_code = code
         u.set("kg_app_access", [])
+        if team:   # synced to Keycloak by sync/access_sync.py (only people with a team are)
+            u.kg_team = team[0]
+            u.last_name = u.last_name or "Sales"   # Keycloak asks for a last name before sign-in
         if apps == "superadmin":   # every app as admin, team ผู้ดูแลระบบ (Keycloak: every app's group)
             u.kg_superadmin, u.kg_team, u.last_name = 1, "ผู้ดูแลระบบ", "Admin"
             apps = []

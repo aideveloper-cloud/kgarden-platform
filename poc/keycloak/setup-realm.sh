@@ -62,6 +62,8 @@ setenv KC_ERPNEXT_CLIENT_SECRET "$(client erpnext 'ERPNext (local dev)' 'http://
 setenv KC_CERP_CLIENT_SECRET "$(client constructionerp 'ConstructionERP (copy on ServerKG, test)' 'http://localhost:8027/auth/oidc/callback' 'http://127.0.0.1:5173/auth/oidc/callback' 'http://localhost:5173/auth/oidc/callback')"
 setenv KC_OPENMES_CLIENT_SECRET "$(client openmes 'OpenMES (production, test)' 'http://localhost:8026/login/keycloak/callback')"
 setenv KC_OPENBOXES_CLIENT_SECRET "$(client openboxes 'OpenBoxes (test)' 'http://localhost:8022/openboxes/auth/login')"
+setenv KC_CRM_CLIENT_SECRET "$(client crm 'KGF-CRM (Horilla CRM, test)' "${KC_CRM_REDIRECT:-http://localhost:8031/kgf/sso/callback/}")"
+setenv KC_MRP_CLIENT_SECRET "$(client mrp 'KGF-MRP (frePPLe, test)' "${KC_MRP_REDIRECT:-http://localhost:8032/kgf/sso/callback/}")"
 # OpenBoxes sign-out (patch 0002) ends the Keycloak session and comes back to its signed-out page
 ob=$(kc get clients -r kgarden -q clientId=openboxes --fields id --format csv --noquotes | head -1)
 kc update "clients/$ob" -r kgarden -s 'attributes."post.logout.redirect.uris"=http://localhost:8022/openboxes/auth/login?loggedOut=1' >/dev/null
@@ -71,6 +73,12 @@ kc update "clients/$om" -r kgarden -s 'attributes."post.logout.redirect.uris"=ht
 # ConstructionERP sign-out (K Garden worktree feat/kg-keycloak) ends the Keycloak session and comes back to its /login
 ce=$(kc get clients -r kgarden -q clientId=constructionerp --fields id --format csv --noquotes | head -1)
 kc update "clients/$ce" -r kgarden -s 'attributes."post.logout.redirect.uris"=http://localhost:8027/login' >/dev/null
+# KGF-CRM sign-out (poc/crm patch 0003) ends the Keycloak session and comes back to its /login/ (-> the sign-in form)
+cr=$(kc get clients -r kgarden -q clientId=crm --fields id --format csv --noquotes | head -1)
+kc update "clients/$cr" -r kgarden -s "attributes.\"post.logout.redirect.uris\"=${KC_CRM_LOGOUT_REDIRECT:-http://localhost:8031/login/}" >/dev/null
+# KGF-MRP sign-out (poc/mrp patch 0002) ends the Keycloak session and comes back to / (-> the sign-in form)
+mr=$(kc get clients -r kgarden -q clientId=mrp --fields id --format csv --noquotes | head -1)
+kc update "clients/$mr" -r kgarden -s "attributes.\"post.logout.redirect.uris\"=${KC_MRP_LOGOUT_REDIRECT:-http://localhost:8032/}" >/dev/null
 # ERPNext's K Garden home page signs out of Keycloak too and comes back to itself (-> the sign-in form)
 er=$(kc get clients -r kgarden -q clientId=erpnext --fields id --format csv --noquotes | head -1)
 kc update "clients/$er" -r kgarden -s 'attributes."post.logout.redirect.uris"=http://erp.localhost:8000/kgarden-apps' >/dev/null
@@ -89,7 +97,9 @@ backchannel erpnext "${KC_BACKCHANNEL_ERPNEXT:-http://host.docker.internal:8000/
 backchannel openboxes "${KC_BACKCHANNEL_OPENBOXES:-http://openboxes:8080/openboxes/auth/backchannelLogout}"
 backchannel openmes "${KC_BACKCHANNEL_OPENMES:-http://host.docker.internal:8026/auth/keycloak/backchannel-logout}"
 backchannel constructionerp "${KC_BACKCHANNEL_CERP:-http://host.docker.internal:8027/api/v1/users/auth/oidc/backchannel-logout/}"
-echo "clients erpnext, constructionerp, openboxes, openmes ready"
+backchannel crm "${KC_BACKCHANNEL_CRM:-http://host.docker.internal:8031/kgf/sso/backchannel-logout/}"
+backchannel mrp "${KC_BACKCHANNEL_MRP:-http://host.docker.internal:8032/kgf/sso/backchannel-logout/}"
+echo "clients erpnext, constructionerp, openboxes, openmes, crm, mrp ready"
 
 # Service account for sync/access_sync.py: manage users and group membership in this realm only.
 sid=$(kc get clients -r kgarden -q clientId=kg-access-sync --fields id --format csv --noquotes | head -1)

@@ -1,0 +1,69 @@
+# KGF-Warehouse (OpenBoxes + K Garden sign-in patch) on KB-PC-07 (/srv/apps/kgarden-openboxes).
+# Route: kgf-app route kgarden-openboxes kgarden-openboxes:8080   (app at <url>/openboxes/)
+# Image is built on the machine (amd64) from ./src = poc/openboxes (Dockerfile + openboxes-kgarden.war).
+services:
+  openboxes:
+    build:
+      context: ./src
+    image: kgarden/openboxes:${OPENBOXES_VERSION:-v0.9.9-hotfix1}-kg1
+    platform: linux/amd64
+    container_name: kgarden-openboxes
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+      uploads-perms: { condition: service_completed_successfully }
+    environment:
+      DATASOURCE_URL: jdbc:mysql://kgarden-openboxes-db/openboxes?serverTimezone=UTC&useSSL=false
+      DATASOURCE_USERNAME: openboxes
+      DATASOURCE_PASSWORD: ${OPENBOXES_DB_PASSWORD:?}
+      GRAILS_SERVER_URL: ${OPENBOXES_URL:?}
+      JAVA_TOOL_OPTIONS: -Xms512m -Xmx1024m -XX:+UseParallelGC -Djava.awt.headless=true
+      OIDC_ISSUER: ${KEYCLOAK_URL:?}/realms/kgarden
+      OIDC_INTERNAL_ISSUER: http://kgarden-keycloak:8080/realms/kgarden
+      OIDC_CLIENT_ID: openboxes
+      OIDC_CLIENT_SECRET: ${KC_OPENBOXES_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OPENBOXES_URL:?}auth/login
+      KG_LOCAL_LOGIN_USERS: ${KG_LOCAL_LOGIN_USERS:-admin}   # password sign-in only for these (the access sync)
+      TZ: Asia/Bangkok
+    volumes:
+      - ./uploads:/app/uploads
+    mem_limit: 1536m
+    networks: [proxy, internal]
+
+  # One-shot: ./uploads starts root-owned; the app runs as user "openboxes".
+  uploads-perms:
+    image: kgarden/openboxes:${OPENBOXES_VERSION:-v0.9.9-hotfix1}-kg1
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    user: "0"
+    entrypoint: ["sh", "-c", "chown -R openboxes:openboxes /app/uploads"]
+    volumes:
+      - ./uploads:/app/uploads
+    network_mode: none
+
+  db:
+    image: mariadb:10.11
+    platform: linux/amd64
+    container_name: kgarden-openboxes-db
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${OPENBOXES_DB_ROOT_PASSWORD:?}   # needed by the nightly dump
+      MARIADB_DATABASE: openboxes
+      MARIADB_USER: openboxes
+      MARIADB_PASSWORD: ${OPENBOXES_DB_PASSWORD:?}
+      TZ: Asia/Bangkok
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--innodb-buffer-pool-size=256M"]
+    volumes:
+      - ./dbdata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      retries: 30
+    mem_limit: 768m
+    networks: [internal]
+
+networks:
+  proxy:
+    external: true
+  internal:

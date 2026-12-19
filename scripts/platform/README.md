@@ -20,13 +20,23 @@ Rebuilt on 2026-12-01 here in the repository (the first versions lived in a temp
 | `test_dept_dashboards.py` | construction (/kpi/construction) and production (/kpi/production) dashboards: only for that department (card, sidebar, data, page), construction limited to the person's projects, figures as in ERPNext (18 checks) |
 | `test_admin_sees_all.py` | the test super admin t0009 sees every module, every department dashboard and every module in the overview (8 checks) |
 | `test_cerp_purchasing.py` | Construction purchasing (cerp-bridge): ERPNext supplier → ConstructionERP contact; approved CERP PO (VAT) → one ERPNext PO in K Garden on the project; CERP-only vendor waits; edit + re-approve → old PO cancelled, new booked; goods receipt → Purchase Receipt; payable invoice with retention → Purchase Invoice; ERPNext Payment Entry with WHT → CERP payment, invoice paid when outstanding 0; nothing twice (23 checks) |
+| `test_crm_login.py` | KGF-CRM (http://localhost:8031, poc/crm patch 0003) → Keycloak client `crm` (state, nonce, PKCE), t0009 made as super admin without a password, no second password after the home page, k1004 refused by the team gate, forged state, password sign-in and API token only for `admin`, sign-out ends Keycloak, back-channel logout, sales person t0006 (ทีมขาย) as Sales Representative (19 checks) |
+| `test_mrp_login.py` | KGF-MRP (frePPLe, http://localhost:8032, poc/mrp patch 0002) → Keycloak client `mrp` (state, nonce, PKCE), t0009 made as superuser and k1003 as planner without a password, no second password after the home page, a second sign-in keeps the first session, k1004 refused by the team gate, forged state, password / basic auth only for `admin` and `erpnext.bridge`, sign-out ends Keycloak, back-channel logout (27 checks: also a brand-new k1003, the tile, the menu sign-out, planner kept out of the user admin; k1003 password `KC_MRP_TEST_PASSWORD` in test.env) |
 | `run_all.sh` | all of them, spaced for OpenMES' sign-in throttle |
 | `setup_local.py` / `restore_local.py` | prepare / clean the local ERPNext (test people, Social Login Key, app addresses; bridge Stock Entries and test Work Orders) |
 
 ## What must be running
 
 * dev Mac: Colima `default` with `erpnext-postgres`, `kg-obtest-keycloak-1` (http://kc.localhost:8020),
-  `kg-obtest-openboxes-1` + db (http://localhost:8022/openboxes); bench Redis (`redis-server config/redis_cache.conf`,
+  `kg-obtest-openboxes-1` + db (http://localhost:8022/openboxes);
+  `kg-obtest-keycloak-1` now runs on Postgres (2026-12-19, after its built-in H2 file was lost to a `docker system
+  prune` once and corrupted once, killed while the VM was out of memory): `docker compose -p kg-obtest -f
+  poc/keycloak/compose.mac.yaml --env-file poc/keycloak/.env up -d` (kg-keycloak-db, volume kg-keycloak-pg; Keycloak
+  mem_limit 1g). To rebuild it from nothing: setup-realm.sh, put each client secret back from poc/keycloak/.env
+  (kcadm update clients/<id> -s secret=...), setup-teams.sh, the access sync, then by hand t0001 (ทีมคลัง + ทีมบัญชี),
+  t0003 (nobody@example.com, ทีมคลัง), t0005 (t0002@example.com, email NOT verified, ทีมคลัง) with T_PW, and the test
+  passwords from test.env (t0009, k1004, k1003, t0006);
+  KGF-MRP `kg-mrptest-*` (http://localhost:8032); bench Redis (`redis-server config/redis_cache.conf`,
   `redis_queue.conf`) and `bench serve --port 8000` in `~/frappe-bench`.
 * ServerKG: OpenMES in `~/server/apps/kgarden-openmes`.
 * tunnels from the Mac: `ssh -N -L 8026:127.0.0.1:8026 server@192.168.1.10` (OpenMES) and
@@ -37,7 +47,7 @@ Rebuilt on 2026-12-01 here in the repository (the first versions lived in a temp
 
 `~/.config/kgarden/` (mode 700; files 600):
 * `test.env`: `KC_ADMIN_PW` (test Keycloak admin), `T_PW` (t0001 / t0003 / t0005), `OB_ADMIN_PW` (OpenBoxes admin),
-  `KC_TEST_USER_PASSWORD` (t0002), `OPENMES_ADMIN_PASSWORD` (OpenMES admin on ServerKG); optional `KC_ERPNEXT_SECRET`.
+  `KC_TEST_USER_PASSWORD` (t0002), `KC_SALES_TEST_PASSWORD` (t0006, ทีมขาย), `OPENMES_ADMIN_PASSWORD` (OpenMES admin on ServerKG); optional `KC_ERPNEXT_SECRET`.
 * `sync.env`: the access sync's ERPNext key (kg.sync@example.com) and ConstructionERP's sync account (`CERP_URL`, `CERP_SYNC_CODE`, `CERP_SYNC_PASSWORD`); `test.env` also holds `KC_CERP_TEST_PASSWORD` (k1004) and `KC_ADMIN_TEST_PASSWORD` (t0009, the test super admin: setup_local.py + sync/access_sync.py, then a permanent password set in Keycloak).
 * `bridge.env`: the settings of both bridges (`ERPNEXT_*` for the user kg.bridge@kgarden.test, `OPENBOXES_*` for the
   account erpnext.bridge, `BRIDGE_WAREHOUSES`, `OPENMES_URL` / `OPENMES_API_KEY` (an `omk_` ERP key), `OPENMES_LINES`,

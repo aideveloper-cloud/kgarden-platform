@@ -27,6 +27,8 @@ run test_admin_sees_all.py
 run test_kg_assets.py
 run test_site_issue_flow.py
 run test_cerp_purchasing.py
+run test_crm_login.py
+run test_mrp_login.py
 run test_purchase_receipt_flow.py
 [ $fail = 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
 exit $fail

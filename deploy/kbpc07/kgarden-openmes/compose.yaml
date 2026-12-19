@@ -1,0 +1,133 @@
+# KGF-Production (OpenMES 0.29.3 + K Garden patches 0001-0008) on KB-PC-07 (/srv/apps/kgarden-openmes).
+# One file instead of upstream docker-compose.yml + compose.override.yml (ServerKG). No ports: the internal Caddy
+# (plain :80, sends /app/* to reverb, the rest to backend) is the route target:
+#   kgf-app route kgarden-openmes kgarden-openmes:80
+# Image built on the machine (amd64) from ./src = the patched checkout (~/Desktop/phase0/openmes, committed HEAD).
+x-openmes: &openmes
+  image: kgarden/openmes:${OPENMES_VERSION:-0.29.3-kg13}
+  platform: linux/amd64
+  pull_policy: never             # built by the backend service
+  restart: unless-stopped
+  networks: [internal]
+  depends_on:
+    postgres: { condition: service_healthy }
+    storage-init: { condition: service_completed_successfully }
+
+x-env: &env
+  APP_NAME: ${APP_NAME:-KGF-Production}
+  APP_ENV: production
+  APP_DEBUG: "false"
+  APP_TIMEZONE: Asia/Bangkok
+  APP_LOCALE: th
+  APP_KEY: ${APP_KEY:?}
+  APP_URL: ${APP_URL:?}
+  SANCTUM_STATEFUL_DOMAINS: ${SANCTUM_STATEFUL_DOMAINS:-}
+  DB_CONNECTION: pgsql
+  DB_HOST: kgarden-openmes-db
+  DB_PORT: "5432"
+  DB_DATABASE: openmes
+  DB_USERNAME: openmes
+  DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+  QUEUE_CONNECTION: database
+  SESSION_DRIVER: database
+  OPENMES_TELEMETRY: "false"
+  LOG_CHANNEL: stderr            # guide rule 9: logs to stdout/stderr
+  LOG_LEVEL: ${LOG_LEVEL:-warning}
+  BROADCAST_CONNECTION: reverb
+  REVERB_APP_ID: openmes
+  REVERB_APP_KEY: ${REVERB_APP_KEY:-openmeskey}
+  REVERB_APP_SECRET: ${REVERB_APP_SECRET:?}
+  REVERB_HOST: kgarden-openmes-reverb
+  REVERB_PORT: "8080"
+  REVERB_SCHEME: http
+
+services:
+  # One-shot: fill ./storage from the image the first time (a bind mount starts empty) and hand it to www-data.
+  storage-init:
+    image: kgarden/openmes:${OPENMES_VERSION:-0.29.3-kg13}
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    user: "0"
+    entrypoint: ["sh", "-c"]
+    command: ["[ -d /seed/framework ] || cp -a /var/www/html/storage/. /seed/; chown -R www-data:www-data /seed"]
+    volumes:
+      - ./storage:/seed
+    network_mode: none
+    depends_on:
+      backend-image: { condition: service_completed_successfully }
+
+  # Builds the image once for every service above (no container keeps running).
+  backend-image:
+    image: kgarden/openmes:${OPENMES_VERSION:-0.29.3-kg13}
+    platform: linux/amd64
+    pull_policy: build
+    build:
+      context: ./src
+      dockerfile: backend/Dockerfile
+    restart: "no"
+    entrypoint: ["true"]
+    network_mode: none
+
+  backend:
+    <<: *openmes
+    container_name: kgarden-openmes-backend
+    environment:
+      <<: *env
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@kgarden.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+      # K Garden sign-in (patch 0001); the server reaches Keycloak by name on the proxy network
+      KEYCLOAK_ISSUER: ${KEYCLOAK_URL:?}/realms/kgarden
+      KEYCLOAK_INTERNAL_ISSUER: http://kgarden-keycloak:8080/realms/kgarden
+      KEYCLOAK_CLIENT_ID: openmes
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
+      KEYCLOAK_PROMPT: ${KEYCLOAK_PROMPT-}
+      KG_LOCAL_LOGIN_USERS: ${KG_LOCAL_LOGIN_USERS:-admin}
+    volumes:
+      - ./storage:/var/www/html/storage
+    networks: [internal, proxy]
+
+  reverb:
+    <<: *openmes
+    container_name: kgarden-openmes-reverb
+    command: php artisan reverb:start --host=0.0.0.0 --port=8080
+    environment:
+      <<: *env
+      REVERB_SERVER_HOST: 0.0.0.0
+      REVERB_SERVER_PORT: "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    platform: linux/amd64
+    container_name: kgarden-openmes
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-data:/data
+    depends_on: [backend, reverb]
+    networks: [internal, proxy]
+
+  postgres:
+    image: postgres:17-alpine
+    platform: linux/amd64
+    container_name: kgarden-openmes-db
+    restart: unless-stopped
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
+    environment:
+      POSTGRES_DB: openmes
+      POSTGRES_USER: openmes          # needed by the nightly dump
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      TZ: Asia/Bangkok
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openmes -d openmes"]
+      interval: 5s
+      retries: 10
+    networks: [internal]
+
+networks:
+  proxy:
+    external: true
+  internal:

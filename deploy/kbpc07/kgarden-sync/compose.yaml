@@ -1,0 +1,38 @@
+# K Garden background jobs on KB-PC-07 (/srv/apps/kgarden-sync). No web page, so no route.
+#   access-sync: ERPNext people (employee code + team) -> Keycloak accounts and team groups, every SYNC_INTERVAL s.
+#                New people's temporary passwords go to ./data/new-passwords.tsv (mode 600) for HR; never logged.
+# Reaches ERPNext and Keycloak by container name over the proxy network.
+services:
+  access-sync:
+    image: python:3.12-slim
+    platform: linux/amd64
+    container_name: kgarden-sync
+    restart: unless-stopped
+    user: "1000:1000"              # the files it writes in ./data belong to the deploy user
+    working_dir: /app
+    env_file: .env
+    environment:
+      ERPNEXT_URL: http://kgarden-erp:8080
+      KEYCLOAK_URL: http://kgarden-keycloak:8080
+      KEYCLOAK_REALM: kgarden
+      KEYCLOAK_CLIENT_ID: kg-access-sync
+      PYTHONUNBUFFERED: "1"
+      TZ: Asia/Bangkok
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        while true; do
+          date '+%F %T access sync'
+          python3 -I access_sync.py --password-file /data/new-passwords.tsv || echo "access sync failed (exit $$?)"
+          sleep "$${SYNC_INTERVAL:-300}"
+        done
+    volumes:
+      - ./access_sync.py:/app/access_sync.py:ro
+      - ./data:/data
+    networks: [proxy]
+
+networks:
+  proxy:
+    external: true

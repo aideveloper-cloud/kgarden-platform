@@ -2,7 +2,7 @@
 
 `kg_bridges.py` runs one round of the bridges in the order the data flows - openmes-bridge (orders, results,
 closing finished Work Orders; master data every 15 minutes), openboxes-bridge `once` (items, purchase orders,
-stock -> ERPNext), site-bridge `all`, cerp-bridge `all` (construction purchasing) - with the settings in `~/.config/kgarden/bridge.env` and `sync.env`.
+stock -> ERPNext), site-bridge `all`, cerp-bridge `all` (construction purchasing), hrm-bridge `employees` (KGF-HR people -> ERPNext Employee; skipped while `HRM_EXPORT_TOKEN` is unset) - with the settings in `~/.config/kgarden/bridge.env` and `sync.env`.
 One bridge failing does not stop the others; rounds never overlap (lock `~/.local/state/kgarden/bridges.lock`).
 Log: `~/.local/state/kgarden/logs/bridges.log` (one old file kept at 5 MB).
 

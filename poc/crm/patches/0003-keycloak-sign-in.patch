@@ -1,0 +1,511 @@
+diff --git a/horilla/settings/base.py b/horilla/settings/base.py
+index 81d5e4a1..f7dcaf5f 100644
+--- a/horilla/settings/base.py
++++ b/horilla/settings/base.py
+@@ -68,6 +68,14 @@ REDIS_URL = env("REDIS_URL")
+ KGF_EXPORT_TOKEN = env("KGF_EXPORT_TOKEN", default="")
+ # Owner (user name) of accounts made from ERPNext customers; empty = no owner.
+ KGF_CRM_ACCOUNT_OWNER = env("KGF_CRM_ACCOUNT_OWNER", default="")
++# K Garden one sign-in (kgf_crm/keycloak.py). Empty issuer = password sign-in as upstream.
++KGF_KEYCLOAK_ISSUER = env("KGF_KEYCLOAK_ISSUER", default="")  # as browsers reach it
++KGF_KEYCLOAK_INTERNAL_ISSUER = env("KGF_KEYCLOAK_INTERNAL_ISSUER", default="")  # as this server reaches it
++KGF_KEYCLOAK_CLIENT_ID = env("KGF_KEYCLOAK_CLIENT_ID", default="crm")
++KGF_KEYCLOAK_CLIENT_SECRET = env("KGF_KEYCLOAK_CLIENT_SECRET", default="")
++KGF_LOCAL_LOGIN_USERS = env("KGF_LOCAL_LOGIN_USERS", default="admin")  # password sign-in (?local=1) only for these
++KGF_CRM_ROLES = env("KGF_CRM_ROLES", default="")  # JSON: KG role -> KGF-CRM role name or "*superuser"
++KGF_CRM_COMPANY = env("KGF_CRM_COMPANY", default="")  # company of people made at sign-in (empty: the only one)
+ 
+ # -----------------------------------------------------------------------------
+ #  Installed Apps Organization
+@@ -167,6 +175,7 @@ MIDDLEWARE = [
+     "django.contrib.sessions.middleware.SessionMiddleware",
+     "django.middleware.common.CommonMiddleware",
+     "django.contrib.auth.middleware.AuthenticationMiddleware",
++    "kgf_crm.keycloak.KeycloakLoginMiddleware",  # K Garden: sign-in through Keycloak
+     "auditlog.middleware.AuditlogMiddleware",
+     "horilla.contrib.core.middlewares.TimezoneMiddleware",
+     "horilla.contrib.core.middlewares.ActiveCompanyMiddleware",
+diff --git a/kgf_crm/keycloak.py b/kgf_crm/keycloak.py
+new file mode 100644
+index 00000000..a15c3f7a
+--- /dev/null
++++ b/kgf_crm/keycloak.py
+@@ -0,0 +1,329 @@
++"""K Garden one sign-in for KGF-CRM: Keycloak (OpenID Connect, realm kgarden), like the other K Garden modules.
++
++* /login/ (and the phone layout's /m/login/) go straight to Keycloak; ``?local=1`` keeps the password form for the
++  accounts in KGF_LOCAL_LOGIN_USERS (admin / service accounts). People who come through Keycloak get no password.
++* Callback: state + nonce checked, code exchanged server to server, ID token signature (realm keys), audience,
++  issuer, expiry checked. Keycloak's team gate (client role ``access``) already refused other teams; the
++  ``kg_access`` claim is checked again. The person is the KGF-CRM user whose user name is the employee code
++  (``kg_employee_code`` claim); a missing user is made when the claim ``kg_role`` (role on the ERPNext User form,
++  app CRM) maps to a KGF-CRM role (KGF_CRM_ROLES). No role = refused, in Thai.
++* Sign-out ends the Keycloak session too; Keycloak's back-channel logout (signed logout token with the session's
++  sid) ends the KGF-CRM sessions of that Keycloak session.
++Disabled (password sign-in as upstream) while KGF_KEYCLOAK_ISSUER is empty.
++"""
++
++import base64
++import hashlib
++import json
++import logging
++import secrets
++import time
++import urllib.parse
++
++import jwt
++import requests
++from django.conf import settings
++from django.contrib.auth import get_user_model, login
++from django.contrib.sessions.backends.base import SessionBase
++from django.http import HttpResponse, HttpResponseBadRequest, HttpResponseRedirect, JsonResponse
++from django.utils.html import escape
++from django.views.decorators.csrf import csrf_exempt
++
++from horilla.web.url_safety import safe_url
++
++log = logging.getLogger("kgf_crm.keycloak")
++
++BACKEND = "django.contrib.auth.backends.ModelBackend"
++REFUSED_NO_ROLE = (
++    "รหัสพนักงานนี้ยังไม่มีบทบาทใน KGF-CRM ให้ผู้ดูแลระบบกำหนดบทบาท (แอป CRM) ในหน้าผู้ใช้ของ ERPNext ก่อน"
++)
++REFUSED_NO_ACCESS = "รหัสพนักงานนี้ไม่มีสิทธิ์เข้า KGF-CRM"
++REFUSED_ROLE_MISSING = "KGF-CRM ยังไม่มีบทบาท “{}” ให้ผู้ดูแลระบบ KGF-CRM สร้างบทบาทนี้ (ตั้งค่า > บทบาท) ก่อน"
++
++
++def enabled():
++    return bool(getattr(settings, "KGF_KEYCLOAK_ISSUER", ""))
++
++
++def _public():
++    return settings.KGF_KEYCLOAK_ISSUER.rstrip("/")
++
++
++def _internal():
++    return (getattr(settings, "KGF_KEYCLOAK_INTERNAL_ISSUER", "") or settings.KGF_KEYCLOAK_ISSUER).rstrip("/")
++
++
++def _redirect_uri(request):
++    return request.build_absolute_uri("/kgf/sso/callback/")
++
++
++def local_users():
++    return {u.strip().lower() for u in getattr(settings, "KGF_LOCAL_LOGIN_USERS", "").split(",") if u.strip()}
++
++
++_jwks = {"at": 0, "keys": None}
++
++
++def _signing_key(token):
++    """The realm key that signed this token (keys cached 10 minutes, fetched again for an unknown kid)."""
++    kid = jwt.get_unverified_header(token).get("kid")
++    for attempt in range(2):
++        if _jwks["keys"] is None or attempt or time.time() - _jwks["at"] > 600:
++            r = requests.get(f"{_internal()}/protocol/openid-connect/certs", timeout=10)
++            r.raise_for_status()
++            _jwks.update(at=time.time(), keys=r.json()["keys"])
++        for k in _jwks["keys"]:
++            if k.get("kid") == kid and k.get("use", "sig") == "sig":
++                return jwt.PyJWK(k).key
++    raise jwt.InvalidTokenError("unknown signing key")
++
++
++def _decode(token, require=()):
++    """Verify a token from the realm. Keycloak names its issuer after the address it was asked on, so the
++    browser's and the server's address are both accepted."""
++    claims = jwt.decode(
++        token, _signing_key(token), algorithms=["RS256", "RS384", "RS512", "PS256", "ES256"],
++        audience=settings.KGF_KEYCLOAK_CLIENT_ID, options={"verify_iss": False, "require": list(require)}, leeway=30,
++    )
++    if claims.get("iss", "").rstrip("/") not in {_public(), _internal()}:
++        raise jwt.InvalidIssuerError("issuer")
++    return claims
++
++
++def _page(message, status=403):
++    body = (
++        "<!doctype html><meta charset=utf-8><title>KGF-CRM</title>"
++        "<body style='font-family:sans-serif;max-width:32rem;margin:4rem auto;text-align:center'>"
++        f"<img src='/static/assets/img/logo.svg' alt='' style='height:64px'><p>{escape(message)}</p>"
++        "<p><a href='/kgf/sso/logout/'>ออกจากระบบ แล้วเข้าด้วยรหัสพนักงานอื่น</a></p></body>"
++    )
++    return HttpResponse(body, status=status)
++
++
++def start(request):
++    """Send the browser to Keycloak (state, nonce and PKCE kept in the session)."""
++    if not enabled():
++        return HttpResponseRedirect("/login/?local=1")
++    state, nonce, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(24), secrets.token_urlsafe(48)
++    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
++    request.session["kgf_sso"] = {
++        "state": state, "nonce": nonce, "verifier": verifier,
++        "next": safe_url(request, request.GET.get("next") or "/"),
++    }
++    q = {
++        "client_id": settings.KGF_KEYCLOAK_CLIENT_ID, "response_type": "code", "scope": "openid email profile",
++        "redirect_uri": _redirect_uri(request), "state": state, "nonce": nonce,
++        "code_challenge": challenge, "code_challenge_method": "S256",
++    }
++    return HttpResponseRedirect(f"{_public()}/protocol/openid-connect/auth?{urllib.parse.urlencode(q)}")
++
++
++def _role_for(code):
++    """KG role (claim kg_role) -> ('superuser', None) | ('role', Role) | ('missing', role name) | (None, None)."""
++    roles = {"admin": "*superuser", "superadmin": "*superuser", "sales_manager": "Sales Manager", "sales": "Sales Representative"}
++    roles.update(json.loads(getattr(settings, "KGF_CRM_ROLES", "") or "{}"))
++    target = roles.get(code or "")
++    if not target:
++        return None, None
++    if target == "*superuser":
++        return "superuser", None
++    from horilla.contrib.core.models import Role
++
++    want = " ".join(target.split()).lower()  # the seeded "Sales  Representative" has two spaces
++    role = next((r for r in Role.all_objects.order_by("pk") if " ".join(r.role_name.split()).lower() == want), None)
++    return ("role", role) if role else ("missing", target)
++
++
++def _default_company():
++    from horilla.contrib.core.models import Company
++
++    name = getattr(settings, "KGF_CRM_COMPANY", "")
++    if name:
++        return Company.objects.filter(name=name).first()
++    only = list(Company.objects.all()[:2])
++    return only[0] if len(only) == 1 else None
++
++
++def user_for_claims(claims):
++    """The KGF-CRM user for these ID token claims, made or brought in line with ERPNext. (user, refusal)."""
++    if claims.get("kg_access") is not True:
++        return None, REFUSED_NO_ACCESS
++    code = (claims.get("kg_employee_code") or claims.get("preferred_username") or "").strip().lower()
++    if not code:
++        return None, REFUSED_NO_ACCESS
++    kind, role = _role_for(claims.get("kg_role"))
++    superadmin = claims.get("kg_superadmin") is True
++    if superadmin:
++        kind, role = "superuser", None
++    if kind == "missing":  # set up in KGF-CRM, not the person's fault: change nothing
++        log.warning("KGF-CRM has no role %r (KG role %r)", role, claims.get("kg_role"))
++        return None, REFUSED_ROLE_MISSING.format(role)
++    User = get_user_model()
++    user = User.objects.filter(username__iexact=code).first()
++    if user is None and kind is None:
++        return None, REFUSED_NO_ROLE
++    if user is not None and not user.is_active:
++        return None, REFUSED_NO_ACCESS
++    if user is None:
++        user = User(username=code, company=_default_company())
++    if code in local_users():
++        return None, "บัญชีนี้ใช้เข้าด้วยรหัสผ่านของ KGF-CRM เท่านั้น"
++    user.email = claims.get("email") or user.email or ""
++    user.first_name = (claims.get("given_name") or user.first_name or "")[:150]
++    user.last_name = (claims.get("family_name") or user.last_name or "")[:150]
++    if kind == "superuser":
++        user.is_superuser = user.is_staff = True
++    elif kind == "role":
++        user.is_superuser = user.is_staff = False
++        user.role = role
++    else:  # no role on the User form any more: keep the account, take its rights away
++        user.is_superuser = user.is_staff = False
++        user.role = None
++    if user.company_id is None:
++        user.company = _default_company()
++    user.set_unusable_password()  # people of the Keycloak sign-in have no KGF-CRM password
++    user.save()
++    if kind is None:
++        return None, REFUSED_NO_ROLE
++    return user, None
++
++
++def callback(request):
++    if not enabled():
++        return HttpResponseRedirect("/login/?local=1")
++    sso = request.session.pop("kgf_sso", None)
++    if request.GET.get("error"):
++        return _page("Keycloak ไม่อนุญาตให้เข้าระบบ: " + request.GET.get("error_description", request.GET["error"]))
++    if not sso or not secrets.compare_digest(request.GET.get("state", ""), sso["state"]):
++        return HttpResponseRedirect("/kgf/sso/login/")  # stale or replayed callback: start again
++    r = requests.post(
++        f"{_internal()}/protocol/openid-connect/token",
++        data={
++            "grant_type": "authorization_code", "code": request.GET.get("code", ""),
++            "redirect_uri": _redirect_uri(request), "code_verifier": sso["verifier"],
++            "client_id": settings.KGF_KEYCLOAK_CLIENT_ID, "client_secret": settings.KGF_KEYCLOAK_CLIENT_SECRET,
++        },
++        timeout=15,
++    )
++    if r.status_code != 200:
++        log.warning("token exchange refused: %s %s", r.status_code, r.text[:200])
++        return HttpResponseRedirect("/kgf/sso/login/")
++    id_token = r.json().get("id_token", "")
++    try:
++        claims = _decode(id_token)
++    except jwt.PyJWTError as e:
++        log.warning("ID token refused: %s", e)
++        return HttpResponseBadRequest("invalid sign-in")
++    if not secrets.compare_digest(str(claims.get("nonce", "")), sso["nonce"]):
++        return HttpResponseBadRequest("invalid sign-in")
++    user, refusal = user_for_claims(claims)
++    if refusal:
++        request.session["kgf_id_token"] = id_token  # so the refusal page's sign-out ends this Keycloak session
++        return _page(refusal)
++    login(request, user, backend=BACKEND)  # new session key
++    request.session["kgf_id_token"] = id_token
++    request.session["kgf_sid"] = claims.get("sid", "")
++    from .models import KeycloakSession
++
++    if claims.get("sid"):
++        KeycloakSession.objects.update_or_create(
++            session_key=request.session.session_key or _saved_key(request), defaults={"sid": claims["sid"]}
++        )
++    return HttpResponseRedirect(sso.get("next") or "/")
++
++
++def _saved_key(request):
++    request.session.save()
++    return request.session.session_key
++
++
++def end_session_url(request, id_token):
++    q = {"client_id": settings.KGF_KEYCLOAK_CLIENT_ID,
++         "post_logout_redirect_uri": request.build_absolute_uri("/login/")}
++    if id_token:
++        q["id_token_hint"] = id_token
++    return f"{_public()}/protocol/openid-connect/logout?{urllib.parse.urlencode(q)}"
++
++
++def logout_view(request):
++    """Sign-out from the refusal page (no KGF-CRM session yet): end the Keycloak session only."""
++    from django.contrib.auth import logout
++
++    id_token = request.session.get("kgf_id_token", "")
++    logout(request)
++    return HttpResponseRedirect(end_session_url(request, id_token) if enabled() else "/login/")
++
++
++@csrf_exempt
++def backchannel_logout(request):
++    """Keycloak -> here, server to server, when a Keycloak session ends: end every KGF-CRM session of it."""
++    if request.method != "POST" or not enabled():
++        return HttpResponseBadRequest()
++    try:
++        claims = _decode(request.POST.get("logout_token", ""), require=["iat"])
++    except (jwt.PyJWTError, ValueError, KeyError) as e:
++        log.warning("logout token refused: %s", e)
++        return HttpResponseBadRequest()
++    if "http://schemas.openid.net/event/backchannel-logout" not in (claims.get("events") or {}) or "nonce" in claims:
++        return HttpResponseBadRequest()
++    sid = claims.get("sid")
++    if not sid:
++        return HttpResponseBadRequest()
++    from importlib import import_module
++
++    from .models import KeycloakSession
++
++    store = import_module(settings.SESSION_ENGINE).SessionStore
++    ended = 0
++    for row in KeycloakSession.objects.filter(sid=sid):
++        s: SessionBase = store(session_key=row.session_key)
++        s.delete()
++        ended += 1
++    KeycloakSession.objects.filter(sid=sid).delete()
++    log.info("back-channel logout: %s session(s) ended", ended)
++    return JsonResponse({"ended": ended})
++
++
++class KeycloakLoginMiddleware:
++    """/login/ and /m/login/ go to Keycloak (password form only with ?local=1, and only for KGF_LOCAL_LOGIN_USERS);
++    /logout/ and /m/logout/ also end the Keycloak session."""
++
++    LOGIN = ("/login/", "/m/login/")
++    PASSWORD_POSTS = ("/admin/login/",)  # Django admin: password only for the local accounts too
++    TOKEN = ("/api/core/token/", "/api/token/")  # JWT by password (refresh / verify need no password)
++    LOGOUT = {"/logout/": b"url=/login", "/m/logout/": b"url=/m/login/"}
++
++    def __init__(self, get_response):
++        self.get_response = get_response
++
++    def __call__(self, request):
++        if not enabled():
++            return self.get_response(request)
++        path = request.path
++        if path in self.LOGIN:
++            if request.method == "GET" and request.GET.get("local") != "1":
++                nxt = request.GET.get("next", "")
++                return HttpResponseRedirect("/kgf/sso/login/" + (f"?{urllib.parse.urlencode({'next': nxt})}" if nxt else ""))
++            if request.method == "POST":
++                name = (request.POST.get("username") or "").strip().lower()
++                if name not in local_users():
++                    return HttpResponseRedirect("/kgf/sso/login/")
++        if path in self.PASSWORD_POSTS and request.method == "POST":
++            if (request.POST.get("username") or "").strip().lower() not in local_users():
++                return HttpResponseRedirect("/kgf/sso/login/")
++        if path in self.TOKEN and request.method == "POST":
++            try:
++                name = (json.loads(request.body or b"{}").get("username") or "").strip().lower()
++            except ValueError:
++                name = (request.POST.get("username") or "").strip().lower()
++            if name not in local_users():
++                return JsonResponse({"detail": "password sign-in is off; use Keycloak"}, status=403)
++        if path in self.LOGOUT:
++            id_token = request.session.get("kgf_id_token", "") if hasattr(request, "session") else ""
++            response = self.get_response(request)
++            marker = self.LOGOUT[path]
++            if id_token and response.status_code == 200 and marker in response.content:
++                target = escape(end_session_url(request, id_token)).encode()
++                response.content = response.content.replace(marker, b"url=" + target, 1)
++            return response
++        return self.get_response(request)
+diff --git a/kgf_crm/migrations/0002_keycloaksession.py b/kgf_crm/migrations/0002_keycloaksession.py
+new file mode 100644
+index 00000000..9078f590
+--- /dev/null
++++ b/kgf_crm/migrations/0002_keycloaksession.py
+@@ -0,0 +1,22 @@
++# Generated by Django 6.1.4 on 2026-12-19 04:24
++
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ('kgf_crm', '0001_initial'),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name='KeycloakSession',
++            fields=[
++                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
++                ('session_key', models.CharField(max_length=40, unique=True)),
++                ('sid', models.CharField(db_index=True, max_length=255)),
++                ('created_at', models.DateTimeField(auto_now_add=True)),
++            ],
++        ),
++    ]
+diff --git a/kgf_crm/models.py b/kgf_crm/models.py
+index 68d14e16..e2af1554 100644
+--- a/kgf_crm/models.py
++++ b/kgf_crm/models.py
+@@ -29,3 +29,11 @@ class ErpContactLink(models.Model):
+ 
+     def __str__(self):
+         return f"{self.contact_id} = {self.erpnext_contact}"
++
++
++class KeycloakSession(models.Model):
++    """Which KGF-CRM session belongs to which Keycloak session (sid), for Keycloak's back-channel logout."""
++
++    session_key = models.CharField(max_length=40, unique=True)
++    sid = models.CharField(max_length=255, db_index=True)
++    created_at = models.DateTimeField(auto_now_add=True)
+diff --git a/kgf_crm/tests.py b/kgf_crm/tests.py
+index 0f1136e7..af348bbe 100644
+--- a/kgf_crm/tests.py
++++ b/kgf_crm/tests.py
+@@ -120,3 +120,82 @@ class Endpoints(TestCase):
+             self.post("/kgf/api/erpnext/customers/", {"customers": [{"name": "C3", "customer_name": "Owned Co"}]},
+                       **AUTH)
+         self.assertEqual(Account.all_objects.get(name="Owned Co").account_owner, self.user)
++
++
++class KeycloakClaimsTests(TestCase):
++    """kgf_crm.keycloak.user_for_claims: who may sign in through Keycloak and as what."""
++
++    def setUp(self):
++        from horilla.contrib.core.models import Company, Role
++
++        self.company = Company.objects.create(name="K Garden and Fence Co., Ltd.")
++        self.manager = Role.all_objects.create(role_name="Sales Manager", company=self.company)
++        self.rep = Role.all_objects.create(role_name="Sales  Representative", company=self.company)
++
++    def claims(self, **kw):
++        base = {"kg_access": True, "kg_employee_code": "S0001", "email": "s0001@example.com",
++                "given_name": "Somsri", "family_name": "Test"}
++        base.update(kw)
++        return base
++
++    def test_no_access_claim_refused(self):
++        from kgf_crm.keycloak import user_for_claims
++
++        user, refusal = user_for_claims(self.claims(kg_access=False, kg_role="sales"))
++        self.assertIsNone(user)
++        self.assertTrue(refusal)
++
++    def test_no_role_refused_and_no_user_made(self):
++        from django.contrib.auth import get_user_model
++
++        from kgf_crm.keycloak import user_for_claims
++
++        user, refusal = user_for_claims(self.claims())
++        self.assertIsNone(user)
++        self.assertIn("บทบาท", refusal)
++        self.assertFalse(get_user_model().objects.filter(username="s0001").exists())
++
++    def test_sales_made_with_role_company_and_no_password(self):
++        from kgf_crm.keycloak import user_for_claims
++
++        user, refusal = user_for_claims(self.claims(kg_role="sales"))
++        self.assertIsNone(refusal)
++        self.assertEqual((user.username, user.role_id, user.company_id), ("s0001", self.rep.pk, self.company.pk))
++        self.assertFalse(user.is_superuser)
++        self.assertFalse(user.has_usable_password())
++
++    def test_role_follows_erpnext_and_removed_role_refused(self):
++        from kgf_crm.keycloak import user_for_claims
++
++        user_for_claims(self.claims(kg_role="sales"))
++        user, _ = user_for_claims(self.claims(kg_role="sales_manager"))
++        self.assertEqual(user.role_id, self.manager.pk)
++        user, refusal = user_for_claims(self.claims())
++        self.assertIsNone(user)
++        from django.contrib.auth import get_user_model
++
++        self.assertIsNone(get_user_model().objects.get(username="s0001").role_id)
++
++    def test_superadmin_and_admin_are_superusers(self):
++        from kgf_crm.keycloak import user_for_claims
++
++        user, _ = user_for_claims(self.claims(kg_superadmin=True))
++        self.assertTrue(user.is_superuser)
++        user, _ = user_for_claims(self.claims(kg_employee_code="s0002", kg_role="admin"))
++        self.assertTrue(user.is_superuser)
++
++    def test_local_account_name_refused(self):
++        from kgf_crm.keycloak import user_for_claims
++
++        user, refusal = user_for_claims(self.claims(kg_employee_code="admin", kg_role="admin"))
++        self.assertIsNone(user)
++        self.assertTrue(refusal)
++
++    def test_missing_kgf_role_refused_without_changes(self):
++        from kgf_crm.keycloak import user_for_claims
++
++        self.rep.delete()
++        user, refusal = user_for_claims(self.claims(kg_role="sales"))
++        self.assertIsNone(user)
++        self.assertIn("Sales Representative", refusal)
++        self.assertFalse(get_user_model().objects.filter(username="s0001").exists())
+diff --git a/kgf_crm/urls.py b/kgf_crm/urls.py
+index 2e46a1a9..6786e650 100644
+--- a/kgf_crm/urls.py
++++ b/kgf_crm/urls.py
+@@ -1,8 +1,12 @@
+ from django.urls import path
+ 
+-from . import views
++from . import keycloak, views
+ 
+ urlpatterns = [
++    path("sso/login/", keycloak.start, name="sso_login"),
++    path("sso/callback/", keycloak.callback, name="sso_callback"),
++    path("sso/logout/", keycloak.logout_view, name="sso_logout"),
++    path("sso/backchannel-logout/", keycloak.backchannel_logout, name="sso_backchannel_logout"),
+     path("api/erpnext/won-accounts/", views.won_accounts, name="won_accounts"),
+     path("api/erpnext/links/", views.save_links, name="save_links"),
+     path("api/erpnext/customers/", views.erpnext_customers, name="erpnext_customers"),

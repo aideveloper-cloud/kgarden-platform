@@ -1,0 +1,53 @@
+# KGF-MRP วางแผนการผลิต (frePPLe Community 10.0 + poc/mrp/patches 0001-0004) on KB-PC-07 (/srv/apps/kgarden-mrp).
+# Route: kgf-app route kgarden-mrp kgarden-mrp:80
+# Image built on the machine (amd64, compiles the C++ planning engine: ~15 min) from ./src = frePPLe's own
+# contrib/container/dockerfile + a source tarball of upstream 0921b70 with the patches (stage.sh modules).
+# frePPLe keeps one database per scenario (frepple0 = default), so its user may create databases; the nightly
+# dump (pg_dumpall) covers them all.
+# After a NEW image: docker compose up -d --force-recreate -V web  (/etc/frepple is an anonymous volume of the image;
+# without -V the old settings file stays). frePPLe sessions are signed cookies, so that signs everyone out.
+services:
+  web:
+    build: ./src
+    image: kgarden/mrp:${MRP_TAG:-kg1}
+    platform: linux/amd64
+    container_name: kgarden-mrp
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POSTGRES_HOST: kgarden-mrp-db
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: frepple
+      FREPPLE_TIME_ZONE: Asia/Bangkok
+      KGF_KEYCLOAK_INTERNAL_ISSUER: http://kgarden-keycloak:8080/realms/kgarden
+      KGF_KEYCLOAK_CLIENT_ID: mrp
+      KGF_SESSION_COOKIE: kgf_mrp_session   # own name: CRM / HR / MRP share one address (cookies ignore the port)
+      TZ: Asia/Bangkok
+    depends_on:
+      db: { condition: service_healthy }
+    volumes:
+      - ./data/logs:/var/log/frepple
+    networks: [proxy, internal]
+
+  db:
+    image: postgres:16
+    platform: linux/amd64
+    container_name: kgarden-mrp-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: frepple
+      POSTGRES_USER: frepple          # needed by the nightly dump
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      TZ: Asia/Bangkok
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U frepple"]
+      interval: 5s
+      retries: 20
+    networks: [internal]
+
+networks:
+  proxy:
+    external: true
+  internal:

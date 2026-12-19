@@ -15,17 +15,18 @@ kc() { docker exec -i "${KC_CONTAINER:-kgarden-poc-keycloak-1}" /opt/keycloak/bi
 kc config credentials --server http://localhost:8080 --realm master --user "$KEYCLOAK_ADMIN" --password "$KEYCLOAK_ADMIN_PASSWORD" >/dev/null
 
 # the K Garden apps that sign in through Keycloak
-CLIENTS="erpnext constructionerp openboxes openmes"
+CLIENTS="erpnext constructionerp openboxes openmes crm mrp hrm"
 # team group -> its apps (confirmed by the business 2026-11-27).
 # Every team also gets erpnext: ERPNext hosts the K Garden home page (/kgarden-apps), the one place everyone
 # signs in and sees the apps their user may open. The ERPNext desk itself still needs the KG App: ERPNEXT role
 # from the User form (a person without it is a Website User: home page only).
-TEAMS="ทีมบัญชี:erpnext ทีมก่อสร้าง:constructionerp,erpnext ทีมคลัง:openboxes,erpnext ทีมผลิต:openmes,erpnext ผู้ดูแลระบบ:erpnext,constructionerp,openboxes,openmes"
+# KGF-HR (hrm) is for every employee (decided 2026-12-19): their own leave / attendance; rights are set in KGF-HR.
+TEAMS="ทีมบัญชี:erpnext,hrm ทีมก่อสร้าง:constructionerp,erpnext,hrm ทีมคลัง:openboxes,erpnext,hrm ทีมผลิต:openmes,mrp,erpnext,hrm ผู้ดูแลระบบ:erpnext,constructionerp,openboxes,openmes,crm,mrp,hrm ทีมขาย:crm,erpnext,hrm"
 
 # The person's role and scope in this app, as the kg_* claims ConstructionERP already reads from ERPNext:
 # kg_app, kg_access, kg_role, kg_scopes, kg_scope_doctype, kg_scope_refs, kg_superadmin, kg_employee_code.
 # sync/access_sync.py writes the kg_<client>_* attributes from ERPNext's User form.
-app_code() { case $1 in erpnext) echo ERPNEXT;; constructionerp) echo CERP;; openboxes) echo OPENBOXES;; openmes) echo OPENMES;; esac; }
+app_code() { case $1 in erpnext) echo ERPNEXT;; constructionerp) echo CERP;; openboxes) echo OPENBOXES;; openmes) echo OPENMES;; crm) echo CRM;; mrp) echo MRP;; hrm) echo HR;; esac; }
 mapper() { # client-uuid name protocolMapper config-json
 	# read the names first: `kc get | grep -q` under pipefail fails when grep quits early (SIGPIPE) and the
 	# mapper is then created twice ("Protocol mapper exists with same name")
@@ -90,6 +91,21 @@ for c in $CLIENTS; do
 		kc create "authentication/executions/$(exec_id "$f" deny-access-authenticator)/config" -r $R -s alias="$f-deny" \
 			-s 'config={"denyErrorMessage":"รหัสพนักงานนี้ไม่มีสิทธิ์เข้าระบบนี้ ถ้าต้องการใช้รหัสพนักงานอื่น ให้ออกจากระบบที่หน้าแรก K Garden แล้วเข้าสู่ระบบใหม่"}' >/dev/null
 	fi
+	# explicit step order: Keycloak 26 gives executions added this way priority 0 and then orders ties by their random
+	# id, so gate-mrp came out password-form-first on 2026-12-19 and an open Keycloak session still got the form.
+	# login (cookie, then form) before team; inside team the role condition before deny. Also repairs older flows.
+	for pair in "$f:$f-login:10" "$f:$f-team:20" "$f-login:auth-cookie:10" "$f-login:$f-form:20" \
+		"$f-team:conditional-user-role:10" "$f-team:deny-access-authenticator:20"; do
+		IFS=: read -r flow step prio <<<"$pair"
+		# PUT needs the whole execution (a bare id + priority fails with "Name is null")
+		kc get "authentication/flows/$flow/executions" -r $R --format json | python3 -c '
+import json,sys
+want,prio=sys.argv[1],int(sys.argv[2])
+for e in json.load(sys.stdin):
+    if e.get("level")==0 and (e.get("providerId")==want or e.get("displayName")==want):
+        e["priority"]=prio; print(json.dumps(e)); break' "$step" "$prio" |
+			kc update "authentication/flows/$flow/executions" -r $R -f - >/dev/null
+	done
 	# the refusal says how to switch person: Keycloak keeps the refused person's session, so the same browser
 	# is refused again until that person signs out (also updates flows made before this text)
 	deny_cfg=$(kc get "authentication/flows/$f/executions" -r $R --format json | python3 -c '

@@ -1,0 +1,37 @@
+# KGF-Planner (Open Planner Studio, branch kg/thai-locale) on KB-PC-07 (/srv/apps/kgarden-planner).
+#   web: the standalone planner. Route: kgf-app route kgarden-planner kgarden-planner:8080
+#   api: headless HTTP API, NOT routed - only for the other K Garden systems at http://kgarden-planner-api:8080
+#        on the proxy network (token OPS_API_TOKEN).
+# The copy that runs inside ERPNext (/kgarden-planner) is the bundle in /srv/apps/kgarden-erp/planner-bundle.
+# Images built on the machine (amd64): web from ./web (Dockerfile.web + nginx.conf + dist built on the Mac),
+# api from ./src (the open-planner-studio checkout, committed HEAD).
+services:
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile.web
+      args:
+        OPS_COMMIT: ${OPS_COMMIT:-unknown}
+    image: kgarden/planner-web:${PLANNER_TAG:-latest}
+    platform: linux/amd64
+    container_name: kgarden-planner
+    restart: unless-stopped
+    mem_limit: 64m
+    networks: [proxy]
+
+  api:
+    build:
+      context: ./src
+      dockerfile: headless/server/Dockerfile
+    image: kgarden/planner-api:${PLANNER_TAG:-latest}
+    platform: linux/amd64
+    container_name: kgarden-planner-api
+    restart: unless-stopped
+    environment:
+      OPS_API_TOKEN: ${OPS_API_TOKEN:?set OPS_API_TOKEN in .env}
+    mem_limit: 768m
+    networks: [proxy]
+
+networks:
+  proxy:
+    external: true

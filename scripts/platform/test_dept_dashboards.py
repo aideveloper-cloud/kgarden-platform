@@ -35,8 +35,12 @@ REFUSED = ("try:\n    frappe.get_attr({m!r})()\n    out = 'allowed'\n"
 
 # 1. who gets which department
 R.check("k1004 (construction) gets the construction dashboard only", as_user(BUYER, DASHES) == ["KPI_CONSTRUCTION"], as_user(BUYER, DASHES))
-R.check("t0002 (production) gets the production dashboard only", as_user(PROD, DASHES) == ["KPI_PRODUCTION"], as_user(PROD, DASHES))
-R.check("t0001 (warehouse) gets neither", as_user(ACCT, DASHES) == ["KPI_WAREHOUSE"], as_user(ACCT, DASHES))
+# The production status sheet (KPI_PRODUCTION_SHEET, kgarden commit ab6cc62) goes to everyone with KGF-Production or
+# KGF-Warehouse access (kgarden.production_sheet.allowed); construction people do not get it.
+R.check("t0002 (production) gets the production dashboard and the production sheet only",
+        as_user(PROD, DASHES) == ["KPI_PRODUCTION", "KPI_PRODUCTION_SHEET"], as_user(PROD, DASHES))
+R.check("t0001 (warehouse) gets the warehouse dashboard and the production sheet, not construction or production",
+        as_user(ACCT, DASHES) == ["KPI_WAREHOUSE", "KPI_PRODUCTION_SHEET"], as_user(ACCT, DASHES))
 for user, method in ((ACCT, "kgarden.kpi.construction.get"), (PROD, "kgarden.kpi.construction.get"),
                      (ACCT, "kgarden.kpi.production.get"), (BUYER, "kgarden.kpi.production.summary")):
     R.check(f"{user.split('@')[0]}: {method.rsplit('.', 2)[-2]} data refused", as_user(user, REFUSED.format(m=method)) == "refused", method)

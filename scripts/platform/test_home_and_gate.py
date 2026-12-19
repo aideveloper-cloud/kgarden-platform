@@ -45,7 +45,8 @@ shown, st, url, body = go(b, HOME, "t0001", stop_at=OB)
 R.check("guest at the home page -> Keycloak form -> the K Garden home page", shown and url == HOME, f"{st} {url}")
 R.check("t0001's home lists exactly the modules ERPNext + KGF-Warehouse",
         tiles(body) == ["ERPNext บัญชี / จัดซื้อ", "KGF-Warehouse คลังสินค้า"], tiles(body))
-R.check("... and the warehouse overview (its only department)", departments(body) == ["คลังสินค้า"], departments(body))
+# + the production status sheet (department การผลิต), which every warehouse person gets (kgarden.production_sheet.allowed)
+R.check("... and the warehouse overview plus the production sheet", departments(body) == ["คลังสินค้า", "การผลิต"], departments(body))
 R.check("... a module opens on the person's to-do page there", 'href="/kgarden-open?app=OPENBOXES"' in body)
 R.check("ERPNext: t0001 is the signed-in user and opens the desk", erp_user(b) == "t0001@example.com" and call(b, ERP + "/desk")[0] == 200)
 shown, st, url, body = go(b, OB + "/auth/login")
@@ -65,8 +66,8 @@ R.check("home page after sign-out shows the Keycloak form", shown, f"{st} {url}"
 b = browser()
 shown, st, url, body = go(b, HOME, "t0003", stop_at=OB)
 R.check("t0003 (one module) lands on the home page too", url == HOME, f"{st} {url}")
-R.check("t0003 lists only KGF-Warehouse (+ the warehouse overview) and gets no desk",
-        tiles(body) == ["KGF-Warehouse คลังสินค้า"] and departments(body) == ["คลังสินค้า"] and call(b, ERP + "/desk")[0] == 403,
+R.check("t0003 lists only KGF-Warehouse (+ the warehouse overview and production sheet) and gets no desk",
+        tiles(body) == ["KGF-Warehouse คลังสินค้า"] and departments(body) == ["คลังสินค้า", "การผลิต"] and call(b, ERP + "/desk")[0] == 403,
         (tiles(body), departments(body)))
 b = browser()
 shown, st, url, body = go(b, HOME, "t0005")

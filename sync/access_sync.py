@@ -31,10 +31,13 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-TEAMS = ["ทีมบัญชี", "ทีมก่อสร้าง", "ทีมคลัง", "ทีมผลิต", "ผู้ดูแลระบบ"]
+TEAMS = ["ทีมบัญชี", "ทีมก่อสร้าง", "ทีมคลัง", "ทีมผลิต", "ผู้ดูแลระบบ", "ทีมขาย"]
 # KG App code (ERPNext) -> Keycloak client. Each client's protocol mappers turn the person's
 # kg_<client>_* attributes into the kg_role / kg_scopes / kg_scope_refs claims (setup-teams.sh).
-APP_CLIENTS = {"ERPNEXT": "erpnext", "CERP": "constructionerp", "OPENBOXES": "openboxes", "OPENMES": "openmes"}
+APP_CLIENTS = {"ERPNEXT": "erpnext", "CERP": "constructionerp", "OPENBOXES": "openboxes", "OPENMES": "openmes",
+               "CRM": "crm",  # KGF-CRM: account made at its first sign-in from these claims (poc/crm)
+               "MRP": "mrp",  # KGF-MRP (frePPLe): likewise (poc/mrp patch 0002)
+               "HR": "hrm"}  # KGF-HR: signs in existing employees only; admin -> superuser (poc/hrm patch 0003)
 # KG role -> OpenMES role (production moved from Carbon to OpenMES on 2026-11-30)
 OPENMES_ROLES = {"operator": "Operator", "supervisor": "Supervisor", "admin": "Admin", "superadmin": "Admin"}
 # KG role -> OpenBoxes role (ids seeded by OpenBoxes: 1 Admin, 2 Manager, 3 Browser, 4 Assistant)

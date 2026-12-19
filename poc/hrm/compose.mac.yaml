@@ -1,0 +1,18 @@
+# Mac test stack for KGF-HR (Horilla HR), used with the upstream docker-compose.yml:
+#   cd ~/Desktop/phase0/hrm
+#   docker compose -p kg-hrmtest -f docker-compose.yml -f ~/Desktop/kgarden-platform/poc/hrm/compose.mac.yaml up -d --build web scheduler db redis
+# -> http://localhost:8030   (nginx of the upstream file is not started)
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:8030:8000"
+    environment:
+      - CSRF_TRUSTED_ORIGINS=http://localhost:8030
+      - TIME_ZONE=Asia/Bangkok
+      - LANGUAGE_CODE=en
+      - HORILLA_TELEMETRY=False
+    # byteHR import: put BYTEHR_BASE_URL=... and BYTEHR_API_KEY=... in this file (mode 600,
+    # outside git). Missing file = import not configured.
+    env_file:
+      - path: ${HOME}/Desktop/phase0/hrm-bytehr.env
+        required: false

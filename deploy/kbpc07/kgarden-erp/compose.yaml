@@ -1,0 +1,157 @@
+# K Garden ERPNext on KB-PC-07 (/srv/apps/kgarden-erp). Same services as deploy/compose.yaml on ServerKG, changed
+# for the KB-PC-07 guide: no ports and no Cloudflare tunnel (the public ERP stays on ServerKG), its own
+# PostgreSQL instead of the shared kgf-postgres, data in folders here (./sites ./logs ./redis-queue ./pgdata).
+# Route: kgf-app route kgarden-erp kgarden-erp:8080
+# Image built on the machine (amd64) from ./src, which stage.sh fills from the committed HEAD of
+# frappe / erpnext / kgarden (uncommitted kgarden changes are NOT included).
+x-erpnext: &erpnext
+  image: kgarden/erpnext:${ERPNEXT_TAG:-latest}
+  platform: linux/amd64
+  pull_policy: never             # built here by the configurator service, never pulled
+  restart: unless-stopped
+  networks: [internal]
+  volumes:
+    - ./sites:/home/frappe/frappe-bench/sites
+    - ./logs:/home/frappe/frappe-bench/logs
+  depends_on:
+    configurator: { condition: service_completed_successfully }
+
+services:
+  # One-shot: a bind mount starts empty and root-owned (a named volume was filled from the image). Copy the
+  # image's sites/ (common_site_config.json, apps.txt) in the first time and hand both folders to frappe (1000).
+  perms:
+    image: kgarden/erpnext:${ERPNEXT_TAG:-latest}
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    user: "0"
+    entrypoint: ["bash", "-c"]
+    command: ["[ -f /seed/common_site_config.json ] || cp -a /home/frappe/frappe-bench/sites/. /seed/; chown -R 1000:1000 /seed /l"]
+    volumes:
+      - ./sites:/seed
+      - ./logs:/l
+    network_mode: none
+
+  # One-shot: writes the shared bench config on every start (restart "no" on purpose).
+  configurator:
+    <<: *erpnext
+    container_name: kgarden-erp-configurator
+    pull_policy: build
+    build:
+      context: ./src
+      dockerfile: Containerfile
+      args:
+        COMMITS: ${ERPNEXT_COMMITS:-unknown}
+    restart: "no"
+    depends_on:
+      perms: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+    entrypoint: ["bash", "-c"]
+    command:
+      - >
+        ls -1 apps > sites/apps.txt;
+        bench set-config -g db_type postgres;
+        bench set-config -g db_host kgarden-erp-db;
+        bench set-config -gp db_port 5432;
+        bench set-config -g redis_cache redis://redis-cache:6379;
+        bench set-config -g redis_queue redis://redis-queue:6379;
+        bench set-config -g redis_socketio redis://redis-queue:6379;
+        bench set-config -gp socketio_port 9000;
+
+  db:
+    image: postgres:16
+    platform: linux/amd64
+    container_name: kgarden-erp-db
+    restart: unless-stopped
+    shm_size: 256m
+    environment:
+      POSTGRES_USER: postgres          # needed by the nightly dump; ERPNext creates its own DB user
+      POSTGRES_PASSWORD: ${PG_SUPERUSER_PASSWORD:?}
+      TZ: Asia/Bangkok
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      retries: 30
+    networks: [internal]
+
+  redis-cache:
+    image: redis:7-alpine
+    platform: linux/amd64
+    restart: unless-stopped
+    mem_limit: 256m
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+    networks: [internal]
+
+  redis-queue:
+    image: redis:7-alpine
+    platform: linux/amd64
+    restart: unless-stopped
+    mem_limit: 256m
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - ./redis-queue:/data
+    networks: [internal]
+
+  backend:
+    <<: *erpnext
+    container_name: kgarden-erp-backend
+    networks: [internal, proxy]   # proxy: reaches kgarden-keycloak / kgarden-planner-api by container name
+    mem_limit: 2g
+    environment:
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-4}
+      GUNICORN_TIMEOUT: "120"
+
+  websocket:
+    <<: *erpnext
+    container_name: kgarden-erp-websocket
+    mem_limit: 256m
+    command: ["node", "/home/frappe/frappe-bench/apps/frappe/realtime/index.js"]
+
+  frontend:
+    <<: *erpnext
+    container_name: kgarden-erp
+    networks: [internal, proxy]
+    mem_limit: 128m
+    command: ["nginx-entrypoint.sh"]
+    environment:
+      BACKEND: kgarden-erp-backend:8000
+      SOCKETIO: kgarden-erp-websocket:9000
+      FRAPPE_SITE_NAME_HEADER: ${ERP_SITE:?}
+      UPSTREAM_REAL_IP_ADDRESS: 0.0.0.0/0
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "on"
+      PROXY_READ_TIMEOUT: "120"
+      CLIENT_MAX_BODY_SIZE: 50m
+    volumes:
+      - ./sites:/home/frappe/frappe-bench/sites
+      - ./logs:/home/frappe/frappe-bench/logs
+      # KGF-Planner bundle (open-planner-studio build:platform), opened at /kgarden-planner behind ERPNext's sign-in
+      - ./planner-bundle:/home/frappe/frappe-bench/sites/assets/kgarden-planner:ro
+    depends_on:
+      backend: { condition: service_started }
+      websocket: { condition: service_started }
+
+  queue-short:
+    <<: *erpnext
+    container_name: kgarden-erp-queue-short
+    mem_limit: 768m
+    command: ["bench", "worker", "--queue", "short,default"]
+
+  queue-long:
+    <<: *erpnext
+    container_name: kgarden-erp-queue-long
+    mem_limit: 768m
+    command: ["bench", "worker", "--queue", "long,default,short"]
+
+  scheduler:
+    <<: *erpnext
+    container_name: kgarden-erp-scheduler
+    mem_limit: 384m
+    command: ["bench", "schedule"]
+
+networks:
+  proxy:
+    external: true
+  internal:

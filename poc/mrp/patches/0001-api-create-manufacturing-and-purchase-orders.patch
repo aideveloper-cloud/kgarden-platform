@@ -1,0 +1,94 @@
+diff --git a/freppledb/input/serializers.py b/freppledb/input/serializers.py
+index 9789b80..b44e99b 100644
+--- a/freppledb/input/serializers.py
++++ b/freppledb/input/serializers.py
+@@ -1457,6 +1457,25 @@ class ManufacturingOrderSerializer(BulkModelSerializer):
+         )
+ 
+ 
++class ManufacturingOrderFlatSerializer(BulkModelSerializer):
++    """
++    K Garden patch: manufacturing orders without the nested "resources" / "materials".
++    django-bulk-drf's bulk create builds the model straight from the validated data, so with
++    the nested fields every POST failed ("required", then "direct assignment to the reverse
++    side of a related set"). Rows that carry no nested data are written with this serializer;
++    the plan derives the resources and materials from the operation.
++    """
++
++    class Meta:
++        model = models.ManufacturingOrder
++        fields = tuple(
++            f
++            for f in ManufacturingOrderSerializer.Meta.fields
++            if f not in ("resources", "materials")
++        )
++        read_only_fields = ManufacturingOrderSerializer.Meta.read_only_fields
++
++
+ class ManufacturingOrderAPI(frePPleBulkModelViewSet):
+     def get_queryset(self):
+         return models.ManufacturingOrder.objects.using(self.request.database).all()
+@@ -1466,6 +1485,22 @@ class ManufacturingOrderAPI(frePPleBulkModelViewSet):
+ 
+     unique_fields = ["reference"]
+ 
++    def get_serializer_class(self):
++        # K Garden patch, see ManufacturingOrderFlatSerializer
++        if self.request.method in ("POST", "PUT", "PATCH"):
++            rows = self.request.data
++            rows = rows if isinstance(rows, list) else [rows]
++            if not any(
++                isinstance(r, dict) and (r.get("resources") or r.get("materials"))
++                for r in rows
++            ):
++                for r in rows:
++                    if isinstance(r, dict):
++                        r.pop("resources", None)
++                        r.pop("materials", None)
++                return ManufacturingOrderFlatSerializer
++        return super().get_serializer_class()
++
+ 
+ class ManufacturingOrderdetailAPI(frePPleRetrieveUpdateDestroyAPIView):
+     def get_queryset(self):
+@@ -1818,6 +1853,40 @@ class PurchaseOrderAPI(frePPleBulkModelViewSet):
+ 
+     unique_fields = ["reference"]
+ 
++    def create(self, request, *args, **kwargs):
++        """
++        K Garden patch: the model's alias fields (ordering_date, receipt_date) share the
++        startdate / enddate columns, and django-bulk-drf's bulk insert wrote both
++        ('column "startdate" specified more than once'), so every POST failed.
++        Validate as usual, then save the rows one by one through the model.
++        """
++        from django.db import transaction
++        from django.db.models import Model
++        from rest_framework import status
++        from rest_framework.response import Response
++
++        rows = request.data if isinstance(request.data, list) else [request.data]
++        ser = self.get_serializer(data=rows, many=True)
++        ser.is_valid(raise_exception=True)
++        model = models.PurchaseOrder
++        refs = []
++        with transaction.atomic(using=request.database):
++            for data in ser.validated_data:
++                kw = {}
++                for k, v in data.items():
++                    f = model._meta.get_field(k)
++                    if f.is_relation and v is not None and not isinstance(v, Model):
++                        kw[f.attname] = v
++                    else:
++                        kw[k] = v
++                obj = model(**kw)
++                obj.save(using=request.database)
++                refs.append(obj.reference)
++        return Response(
++            {"created": len(refs), "updated": 0, "failed": 0, "data": refs},
++            status=status.HTTP_201_CREATED,
++        )
++
+ 
+ class PurchaseOrderdetailAPI(frePPleRetrieveUpdateDestroyAPIView):
+     def get_queryset(self):

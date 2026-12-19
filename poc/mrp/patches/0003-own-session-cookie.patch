@@ -1,0 +1,13 @@
+diff --git a/djangosettings.py b/djangosettings.py
+index e9b0ef0..2048586 100644
+--- a/djangosettings.py
++++ b/djangosettings.py
+@@ -463,5 +463,8 @@ KGF_KEYCLOAK_CLIENT_ID = os.environ.get("KGF_KEYCLOAK_CLIENT_ID", "mrp")
+ KGF_KEYCLOAK_CLIENT_SECRET = os.environ.get("KGF_KEYCLOAK_CLIENT_SECRET", "")
+ KGF_LOCAL_LOGIN_USERS = os.environ.get("KGF_LOCAL_LOGIN_USERS", "admin,erpnext.bridge")
+ KGF_MRP_ROLES = os.environ.get("KGF_MRP_ROLES", "")  # JSON {"kg role": "superuser|planner|viewer"}
++# K Garden: KGF-CRM, KGF-HR and KGF-MRP are all Django on one address (192.168.1.30, different ports) and browsers
++# share cookies across ports: with the same "sessionid" each sign-in would end the others' sessions.
++SESSION_COOKIE_NAME = os.environ.get("KGF_SESSION_COOKIE", "sessionid")
+ if KGF_KEYCLOAK_ISSUER:
+     LOGIN_URL = "/kgf/sso/login/"

@@ -11,6 +11,8 @@ A round:
   3. site-bridge all         (construction sites; warehouse issues -> site stock)
   4. cerp-bridge all         (suppliers -> ConstructionERP; its POs, receipts, invoices -> ERPNext; ERPNext
                              payments -> ConstructionERP)
+  5. hrm-bridge employees    (KGF-HR people -> ERPNext Employee, Department, Designation, Branch);
+                             skipped while HRM_EXPORT_TOKEN is not set
 One bridge failing does not stop the others. Rounds never overlap: a lock file
 (~/.local/state/kgarden/bridges.lock); a round that finds it taken is skipped. Settings come from
 ~/.config/kgarden/bridge.env and sync.env (values with spaces are fine). Output: ~/.local/state/kgarden/logs/bridges.log.
@@ -76,6 +78,8 @@ def one_round():
     run("openboxes-bridge once", [str(REPO / "services/openboxes-bridge/target/release/openboxes-bridge"), "once"])
     run("site-bridge all", [py, str(REPO / "services/site-bridge/site_bridge.py"), "all"])
     run("cerp-bridge all", [py, str(REPO / "services/cerp-bridge/cerp_bridge.py"), "all"])
+    if os.environ.get("HRM_EXPORT_TOKEN"):
+        run("hrm-bridge employees", [py, str(REPO / "services/hrm-bridge/hrm_bridge.py"), "employees"])
 
 
 def main():

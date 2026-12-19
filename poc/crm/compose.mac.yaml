@@ -1,0 +1,16 @@
+# Mac test stack for KGF-CRM (Horilla CRM), used with the upstream docker-compose.yml:
+#   cd ~/Desktop/phase0/crm
+#   docker compose -p kg-crmtest -f docker-compose.yml -f ~/Desktop/kgarden-platform/poc/crm/compose.mac.yaml \
+#     up -d --build web db redis
+# -> http://localhost:8031   (nginx of the upstream file is not started; Celery services optional)
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:8031:8000"
+    environment:
+      - ALLOWED_HOSTS=localhost,127.0.0.1,host.docker.internal
+      - CSRF_TRUSTED_ORIGINS=http://localhost:8031,http://127.0.0.1:8031
+      # bridge token (ERPNext link): KGF_EXPORT_TOKEN=... in this file (mode 600, outside git)
+    env_file:
+      - path: ${HOME}/Desktop/phase0/crm-bridge.env
+        required: false

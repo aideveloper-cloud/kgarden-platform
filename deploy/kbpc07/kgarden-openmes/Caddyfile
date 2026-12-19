@@ -1,0 +1,15 @@
+# Container names, not service names: on the shared proxy network "backend" can also be ERPNext's.
+# KGF-Production behind the machine's own Caddy: plain HTTP on :80 only (no TLS, no published ports).
+{
+	auto_https off
+	admin off
+}
+
+:80 {
+	handle /app/* {
+		reverse_proxy kgarden-openmes-reverb:8080
+	}
+	handle {
+		reverse_proxy kgarden-openmes-backend:8000
+	}
+}

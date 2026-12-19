@@ -1,0 +1,58 @@
+# K Garden sign-in (Keycloak) on KB-PC-07 (/srv/apps/kgarden-keycloak). Follows the KB-PC-07 deploy guide:
+# no ports (Caddy routes kgf-app route kgarden-keycloak kgarden-keycloak:8080), own database on "internal",
+# data in ./pgdata, secrets in .env (600).
+#
+# The other K Garden systems reach it inside Docker at http://kgarden-keycloak:8080 (network "proxy");
+# browsers use KEYCLOAK_URL (http://192.168.1.30:<port from kgf-app route>). KC_HOSTNAME pins the issuer to
+# KEYCLOAK_URL, so tokens fetched over the internal address still carry the browser issuer.
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_TAG:-26.4}
+    platform: linux/amd64
+    container_name: kgarden-keycloak
+    restart: unless-stopped
+    command: ["start"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://kgarden-keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
+      KC_HOSTNAME: ${KEYCLOAK_URL:?http://192.168.1.30:<port>}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_ENABLED: "true"          # the machine has no HTTPS yet (guide section 9)
+      KC_HTTP_PORT: "8080"
+      KC_PROXY_HEADERS: xforwarded     # behind the machine's Caddy
+      KC_HEALTH_ENABLED: "true"
+      JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=65
+      TZ: Asia/Bangkok
+    volumes:
+      - ./themes/kgarden:/opt/keycloak/themes/kgarden:ro   # K Garden login page (poc/keycloak/themes)
+    depends_on:
+      db: { condition: service_healthy }
+    mem_limit: 1g
+    networks: [proxy, internal]
+
+  db:
+    image: postgres:17
+    platform: linux/amd64
+    container_name: kgarden-keycloak-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: keycloak          # needed by the nightly dump
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: keycloak
+      TZ: Asia/Bangkok
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
+      interval: 5s
+      retries: 30
+    networks: [internal]
+
+networks:
+  proxy:
+    external: true
+  internal:

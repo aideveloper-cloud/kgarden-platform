@@ -1,0 +1,82 @@
+# KGF-CRM (Horilla CRM v1.20 + poc/crm/patches 0001-0003) on KB-PC-07 (/srv/apps/kgarden-crm).
+# Route: kgf-app route kgarden-crm kgarden-crm:8000
+# Image built on the machine (amd64) from ./src = upstream 6254a8a7 with the patches applied (stage.sh).
+# Celery worker/beat are not started (mail polling only); add them later if mail or reminders are wanted.
+services:
+  web:
+    build: ./src
+    image: kgarden/crm:${CRM_TAG:-kg1}
+    platform: linux/amd64
+    container_name: kgarden-crm
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DEBUG: "0"
+      ENVIRONMENT: production
+      SECRET_KEY_FILE: /app/.secrets/secret_key
+      DATABASE_URL: postgres://horilla:${POSTGRES_PASSWORD:?}@kgarden-crm-db:5432/horilla
+      REDIS_URL: redis://kgarden-crm-redis:6379/0
+      CELERY_BROKER_URL: redis://kgarden-crm-redis:6379/0
+      CELERY_RESULT_BACKEND: redis://kgarden-crm-redis:6379/0
+      KGF_KEYCLOAK_INTERNAL_ISSUER: http://kgarden-keycloak:8080/realms/kgarden
+      KGF_KEYCLOAK_CLIENT_ID: crm
+      TIME_ZONE: Asia/Bangkok
+      TZ: Asia/Bangkok
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      data-perms: { condition: service_completed_successfully }
+    volumes:
+      - ./data/secrets:/app/.secrets
+      - ./data/media:/app/media
+    networks: [proxy, internal]
+
+  # One-shot: bind-mounted folders start owned by root; the app runs as uid 1000.
+  data-perms:
+    image: kgarden/crm:${CRM_TAG:-kg1}
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    user: "0"
+    entrypoint: ["sh", "-c", "chown -R 1000:1000 /app/.secrets /app/media"]
+    volumes:
+      - ./data/secrets:/app/.secrets
+      - ./data/media:/app/media
+    network_mode: none
+
+  db:
+    image: postgres:16-alpine
+    platform: linux/amd64
+    container_name: kgarden-crm-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: horilla
+      POSTGRES_USER: horilla          # needed by the nightly dump
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      TZ: Asia/Bangkok
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U horilla -d horilla"]
+      interval: 5s
+      retries: 20
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    platform: linux/amd64
+    container_name: kgarden-crm-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+    networks: [internal]
+
+networks:
+  proxy:
+    external: true
+  internal:

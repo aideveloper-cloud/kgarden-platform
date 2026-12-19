@@ -1,0 +1,63 @@
+# KGF-Construction COPY for the K Garden platform (ConstructionERP, branch feat/kg-keycloak) on KB-PC-07
+# (/srv/apps/kgarden-cerp). Test copy only: the live kgf-construction on ServerKG is not touched.
+# Route: kgf-app route kgarden-cerp kgarden-cerp:8080
+# Image built on the machine (amd64) from ./src (the worktree) with the frontend built on the Mac (./frontend-dist),
+# same as poc/cerp/build-image.sh (the upstream frontend stage needs ~14 GB).
+services:
+  app:
+    build:
+      context: ./src
+      dockerfile: Dockerfile.kgarden          # stage.sh: upstream Dockerfile without the frontend stage
+      additional_contexts:
+        frontend-dist: ./frontend-dist
+    image: kgarden/cerp:${CERP_TAG:-kg11}
+    platform: linux/amd64
+    container_name: kgarden-cerp
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OE_DB_HOST: kgarden-cerp-db
+      OE_DATA_DIR: /data
+      OIDC_INTERNAL_ISSUER_URL: http://kgarden-keycloak:8080/realms/kgarden
+      TZ: Asia/Bangkok
+    depends_on:
+      db: { condition: service_healthy }
+      data-perms: { condition: service_completed_successfully }
+    volumes:
+      - ./data:/data
+    networks: [proxy, internal]
+
+  # One-shot: ./data starts owned by root; the app runs as user "oe".
+  data-perms:
+    image: kgarden/cerp:${CERP_TAG:-kg11}
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    user: "0"
+    entrypoint: ["sh", "-c", "chown -R oe:oe /data"]
+    volumes:
+      - ./data:/data
+    network_mode: none
+
+  db:
+    image: postgres:16
+    platform: linux/amd64
+    container_name: kgarden-cerp-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: cerp
+      POSTGRES_USER: cerp             # needed by the nightly dump
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      TZ: Asia/Bangkok
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cerp -d cerp"]
+      interval: 5s
+      retries: 20
+    networks: [internal]
+
+networks:
+  proxy:
+    external: true
+  internal:

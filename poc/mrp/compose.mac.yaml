@@ -1,0 +1,44 @@
+# Mac test stack for KGF-MRP (frePPLe Community 10.0, MIT; copy github.com/aideveloper-cloud/MRP).
+#   image:  see README.md (docker build from ~/Desktop/phase0/mrp-build)
+#   up:     docker compose -p kg-mrptest -f ~/Desktop/kgarden-platform/poc/mrp/compose.mac.yaml up -d
+#   ->      http://localhost:8032
+# Own Postgres (frePPLe makes one database per scenario, so its user must be able to create databases).
+# The DB password lives in ~/Desktop/phase0/mrp.env (mode 600, outside git).
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: frepple
+      POSTGRES_DB: frepple
+    env_file:
+      - path: ${HOME}/Desktop/phase0/mrp.env
+    volumes:
+      - mrp-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U frepple"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  web:
+    image: kgarden/frepple:10.0.0-kg5
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: frepple
+      FREPPLE_TIME_ZONE: Asia/Bangkok
+      FREPPLE_CSRF_TRUSTED_ORIGINS: http://localhost:8032 http://127.0.0.1:8032
+    env_file:
+      - path: ${HOME}/Desktop/phase0/mrp.env
+    ports:
+      - "127.0.0.1:8032:80"
+    volumes:
+      - mrp-logs:/var/log/frepple
+    restart: unless-stopped
+
+volumes:
+  mrp-db:
+  mrp-logs:

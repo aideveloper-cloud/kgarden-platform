@@ -1,0 +1,51 @@
+# Mac test Keycloak (http://kc.localhost:8020, realm kgarden) on Postgres.
+# Until 2026-12-19 it ran start-dev on its built-in H2 file, which was lost once to a docker prune and corrupted once.
+#   docker compose -p kg-obtest -f poc/keycloak/compose.mac.yaml --env-file poc/keycloak/.env up -d
+# Secrets in poc/keycloak/.env (mode 600): KEYCLOAK_ADMIN, KEYCLOAK_ADMIN_PASSWORD, KC_DB_PASSWORD.
+# Container name stays kg-obtest-keycloak-1: setup-realm.sh / setup-teams.sh (KC_CONTAINER) and the tests use it.
+name: kg-obtest
+
+services:
+  keycloak-db:
+    image: postgres:16
+    container_name: kg-keycloak-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: ${KC_DB_PASSWORD:?}
+      TZ: Asia/Bangkok
+    volumes: [kg-keycloak-pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
+      interval: 5s
+      retries: 20
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    container_name: kg-obtest-keycloak-1
+    restart: unless-stopped
+    command: ["start-dev"]
+    mem_limit: 1g
+    depends_on:
+      keycloak-db: {condition: service_healthy}
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KC_DB_PASSWORD:?}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?}
+      KC_HTTP_PORT: "8080"
+      KC_HEALTH_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+      JAVA_OPTS_KC_HEAP: -XX:MaxRAMPercentage=65   # of mem_limit; without a limit Java sizes itself to the whole VM
+      TZ: Asia/Bangkok
+    volumes:
+      - ./themes/kgarden:/opt/keycloak/themes/kgarden:ro
+      - kg-keycloak-export:/opt/keycloak/data/import-export   # realm exports (kc.sh export --dir here)
+    ports: ["127.0.0.1:8020:8080"]
+
+volumes:
+  kg-keycloak-pg: {name: kg-keycloak-pg}
+  kg-keycloak-export: {name: kg-keycloak-export}

@@ -1,0 +1,104 @@
+# KGF-HR (Horilla HR + poc/hrm/patches 0001-0003) on KB-PC-07 (/srv/apps/kgarden-hr).
+# Route: kgf-app route kgarden-hr kgarden-hr:8000
+# Image built on the machine (amd64) from ./src = upstream df40aa1 with the patches applied (stage.sh modules).
+# The scheduler runs Horilla's background jobs (exactly one copy: its jobs are not idempotent).
+x-hr-env: &hr-env
+  DEBUG: "0"
+  HORILLA_ENV: production
+  DB_HOST: kgarden-hr-db
+  DB_PORT: "5432"
+  DATABASE_URL: postgres://horilla:${POSTGRES_PASSWORD:?}@kgarden-hr-db:5432/horilla
+  REDIS_URL: redis://kgarden-hr-redis:6379/0
+  HORILLA_TRUSTED_PROXIES: ""
+  KGF_KEYCLOAK_INTERNAL_ISSUER: http://kgarden-keycloak:8080/realms/kgarden
+  KGF_KEYCLOAK_CLIENT_ID: hrm
+  KGF_COOKIE_SECURE: "0"
+  KGF_SESSION_COOKIE: kgf_hr_session      # own name: CRM / HR / MRP share one address (cookies ignore the port)
+  HORILLA_TELEMETRY: "False"
+  TIME_ZONE: Asia/Bangkok
+  TZ: Asia/Bangkok
+
+services:
+  web:
+    build: ./src
+    image: kgarden/hr:${HR_TAG:-kg1}
+    platform: linux/amd64
+    container_name: kgarden-hr
+    restart: unless-stopped
+    env_file: .env
+    environment: *hr-env
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      data-perms: { condition: service_completed_successfully }
+    volumes:
+      - ./data/media:/app/media
+    networks: [proxy, internal]
+
+  scheduler:
+    image: kgarden/hr:${HR_TAG:-kg1}
+    platform: linux/amd64
+    pull_policy: never
+    container_name: kgarden-hr-scheduler
+    restart: unless-stopped
+    command: python manage.py run_scheduler
+    env_file: .env
+    environment:
+      <<: *hr-env
+      HORILLA_SKIP_RELEASE_TASKS: "1"
+    healthcheck:
+      disable: true
+    depends_on:
+      web: { condition: service_healthy }
+    volumes:
+      - ./data/media:/app/media
+    networks: [internal]
+
+  # One-shot: the bind-mounted media folder starts owned by root; the app runs as uid 1000 (appuser).
+  data-perms:
+    image: kgarden/hr:${HR_TAG:-kg1}
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    user: "0"
+    entrypoint: ["sh", "-c", "chown -R 1000:1000 /app/media"]
+    volumes:
+      - ./data/media:/app/media
+    network_mode: none
+
+  db:
+    image: postgres:16-alpine
+    platform: linux/amd64
+    container_name: kgarden-hr-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: horilla
+      POSTGRES_USER: horilla          # needed by the nightly dump
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      TZ: Asia/Bangkok
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U horilla -d horilla"]
+      interval: 5s
+      retries: 20
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    platform: linux/amd64
+    container_name: kgarden-hr-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+    networks: [internal]
+
+networks:
+  proxy:
+    external: true
+  internal:
