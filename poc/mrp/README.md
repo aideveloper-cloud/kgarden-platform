@@ -19,13 +19,14 @@ stack and is joined to the core (ERPNext) by:
 
     B=~/Desktop/phase0/mrp-build; mkdir -p $B
     cd ~/Desktop/phase0/mrp   # patches applied: git apply ~/Desktop/kgarden-platform/poc/mrp/patches/000*.patch
-    # kgf_sso is new (untracked): git stash create leaves it out, so add its files by hand
-    git archive --format=tar.gz $(for f in freppledb/kgf_sso/*.py; do echo --prefix=frepple-10.0.0/freppledb/kgf_sso/ --add-file=$f; done) \
+    # new files (kgf_sso, css/kgf, locale/th, js/kgf-th.js) are untracked: git stash create leaves them out, so add them by hand
+    git archive --format=tar.gz $(git ls-files --others --exclude-standard | grep -v __pycache__ | \
+        while read f; do echo --prefix=frepple-10.0.0/$(dirname $f)/ --add-file=$f; done) \
       --prefix=frepple-10.0.0/ -o $B/frepple-10.0.0.tar.gz $(git stash create || echo HEAD)
     tar -xzOf $B/frepple-10.0.0.tar.gz frepple-10.0.0/freppledb/input/serializers.py | grep -c "K Garden patch"   # must be 3
-    tar -tzf $B/frepple-10.0.0.tar.gz | grep -c kgf_sso/                                                            # must be 3
+    tar -tzf $B/frepple-10.0.0.tar.gz | grep -c "kgf_sso/\|locale/th/"                                           # must be 8
     cp contrib/container/dockerfile $B/Dockerfile
-    cd $B && docker build -t kgarden/frepple:10.0.0-kg4 .   # kg4 = patches 0001-0004
+    cd $B && docker build -t kgarden/frepple:10.0.0-kg6 .   # kg6 = patches 0001-0006
 
 ## Run (Mac test stack)
 
@@ -92,6 +93,14 @@ Rebuild the theme after editing `css/kgf/theme.scss`: bootstrap@5.3.8 + sass@1.7
 and the function `theme-name()` = "kgf" (as Gruntfile.js `themeconfig`).
 Existing users keep the theme saved on their account: after the new image, switch those on the old default once
 (`User.objects.using(db).filter(theme='earth').update(theme='kgf')` for every scenario in use).
+Brand style A (patch 0006, 2026-12-21, see `brand/README.md`): theme `kgf` keeps its name (saved user themes still
+apply). Charcoal header `#1f1f1f` with a 3 px `#f5a623` line, `img/kgf-mark-reverse.png` + "KGF-MRP" (CSS `::after`),
+white menu text, active/hovered menu orange with charcoal text, dropdown hover cream; Prompt for headings and menus,
+Sarabun for text (Google Fonts in `css/kgf/fonts.css`, as the other modules); page `#f6f5f2`, cards `#e4e1db` / 12 px,
+links `#a35f00`, main buttons `#d97f06` white bold (hover `#e0921a`). The header rules are an `@if $theme-name == "kgf"`
+block at the end of `css/frepple.scss`; FontAwesome stays first in each font list (icons in placeholders and the
+breadcrumb divider). The logo switch is in `admin/base_site.html`, `NavBar.vue` and the built `static/spa/main.js`.
+Other themes are not rebuilt and do not change.
 Patch 0003 (`own-session-cookie`, from the KB-PC-07 deploy) lets KGF-MRP use its own session cookie name
 (`KGF_SESSION_COOKIE`): KGF-CRM, KGF-HR and KGF-MRP share one address there.
 
@@ -104,8 +113,30 @@ second one is made for it. Submitted documents are never touched; they come back
 Work Orders take their warehouses from the latest Work Order of the same BOM, and have multi-level BOM off
 (KGF-MRP plans the sub-assemblies).
 
+## Thai screens — patch 0005 (2026-12-19)
+
+Thai is the default language (first in `LANGUAGES`); a person can still pick another one in their preferences.
+- `freppledb/locale/th/LC_MESSAGES/django.po|djangojs.po` (+ `.mo`): 1,303 + 459 texts, translated with a
+  K Garden glossary (ใบสั่งผลิต, ใบสั่งซื้อ, สต็อก, ขั้นตอนการผลิต, ทรัพยากร, ระยะเวลานำ ...). After editing a `.po`:
+  `msgfmt -c -o django.mo django.po` (same for djangojs), then rebuild the image.
+- A few texts frePPLe writes straight into its HTML in English: templates now use `{% translate %}`; dashboard
+  widget texts go through `freppledb/kgf_sso/i18n.py` (`translate_html`, list `TEXTS`).
+- Vue screens: their compiled bundles have no Thai, so `static/js/kgf-th.js` (loaded on every page, generated from
+  the catalogs) adds the Thai texts to each screen's vue-i18n. The order panel's heading is now translated when
+  drawn (two small edits in `static/input/main.js` and `static/input/spa/main.js`).
+- New people from Keycloak get language `th` (`kgf_sso/sso.py`). People who signed in before need it once, in
+  every scenario (the bridge and admin keep theirs):
+
+      docker exec <web> frepplectl shell -c "
+      from freppledb.common.models import User, Scenario
+      for db in [s.name for s in Scenario.objects.using('default').filter(status='In use')]:
+          print(db, User.objects.using(db).filter(language__in=['auto','en']).exclude(username__in=['admin','erpnext.bridge']).update(language='th'))"
+
+- Browsers keep static files for 3 hours: after the update, people may need one hard reload (Ctrl+Shift+R)
+  to see the Thai order panel.
+
 ## Open
 
 - `run` is not in services/scheduler yet (a plan every minute is too much; e.g. hourly or on demand).
-- Thai (frePPLe has no Thai translation; the K Garden look is done, patch 0004).
+- Thai: check the wording with the planners (some planning terms were translated by meaning, e.g. fence, pegging).
 - Deploy to KB-PC-07; a dedicated read-only ERPNext user for the bridge.

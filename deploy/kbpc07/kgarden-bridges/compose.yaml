@@ -1,0 +1,74 @@
+# K Garden bridges on KB-PC-07 (/srv/apps/kgarden-bridges), turned on 2026-12-21. No web page, so no route.
+# Reaches ERPNext and the modules by container name over the proxy network. One round every BRIDGE_INTERVAL s
+# (default 300), in the order the data flows (services/scheduler/kg_bridges.py):
+#   openmes-bridge masterdata (every MASTERDATA_EVERY rounds) / orders / results   ERPNext <-> KGF-Production
+#   openboxes-bridge once    ERPNext items, POs -> KGF-Warehouse; its stock -> ERPNext (Rust, built on the server)
+#   site-bridge all          construction sites; warehouse issues -> site stock
+#   cerp-bridge all          ConstructionERP purchasing <-> ERPNext
+#   hrm-bridge employees     KGF-HR people -> ERPNext Employee
+#   crm-bridge customers     ERPNext customers <-> KGF-CRM won deals
+#   mrp-bridge run           ERPNext -> KGF-MRP, plan, proposals -> ERPNext DRAFTS (every MRP_EVERY rounds, 12 = 1 h)
+# One bridge failing does not stop the others. State files (cursors, retries) in ./data.
+# Cutover (in .env): BRIDGE_STOCK_SINCE, BRIDGE_PO_SINCE, OPENMES_BRIDGE_SINCE = 2026-12-21.
+# Code: ./bridges = kgarden-platform services/*-bridge; openboxes-bridge/openboxes-bridge = cargo build --release.
+services:
+  bridges:
+    image: python:3.12-slim
+    platform: linux/amd64
+    container_name: kgarden-bridges
+    restart: unless-stopped
+    user: "1000:1000"
+    working_dir: /app
+    env_file: .env
+    environment:
+      ERPNEXT_URL: http://kgarden-erp:8080
+      ERPNEXT_COMPANY: K Garden
+      HRM_URL: http://kgarden-hr:8000
+      CRM_URL: http://kgarden-crm:8000
+      MRP_URL: http://kgarden-mrp
+      HRM_COMPANY_MAP: K Garden and Fence Co., Ltd.=K Garden
+      HRM_LINK_USERS: "0"
+      CRM_COMPANY: K Garden and Fence Co., Ltd.
+      ERPNEXT_TRANSIT_WAREHOUSE: สินค้าระหว่างทาง - KG
+      OPENBOXES_URL: http://kgarden-openboxes:8080/openboxes
+      BRIDGE_WAREHOUSES: โกดังพระนอน=โกดังพระนอน - KG;โกดังเดชา / ผลิตตะแกรง=โกดังเดชา / ผลิตตะแกรง - KG;โกดังเดชา / ผลิตเสา+ประตู=โกดังเดชา / ผลิตเสา+ประตู - KG;โกดังโชคดี=โกดังโชคดี - KG
+      BRIDGE_STATE: /data/openboxes-bridge-state.json
+      OPENMES_URL: http://kgarden-openmes
+      # Work Order target warehouse -> OpenMES line (user 2026-12-21); PILE has no warehouse yet
+      OPENMES_LINES: โกดังเดชา / ผลิตตะแกรง - KG=FENCE;โกดังเดชา / ผลิตเสา+ประตู - KG=GATE
+      OPENMES_BRIDGE_STATE: /data/openmes-bridge-state.json
+      CERP_URL: http://kgarden-cerp:8080
+      CERP_BRIDGE_STATE: /data/cerp-bridge-state.json
+      PYTHONUNBUFFERED: "1"
+      TZ: Asia/Bangkok
+    command:
+      - sh
+      - -c
+      - |
+        n=0
+        while true; do
+          date '+%F %T bridges'
+          if [ $$((n % $${MASTERDATA_EVERY:-3})) -eq 0 ]; then
+            python3 -I bridges/openmes-bridge/openmes_bridge.py masterdata || echo "openmes-bridge masterdata failed (exit $$?)"
+          fi
+          python3 -I bridges/openmes-bridge/openmes_bridge.py orders || echo "openmes-bridge orders failed (exit $$?)"
+          python3 -I bridges/openmes-bridge/openmes_bridge.py results || echo "openmes-bridge results failed (exit $$?)"
+          bridges/openboxes-bridge/openboxes-bridge once || echo "openboxes-bridge failed (exit $$?)"
+          python3 -I bridges/site-bridge/site_bridge.py all || echo "site-bridge failed (exit $$?)"
+          python3 -I bridges/cerp-bridge/cerp_bridge.py all || echo "cerp-bridge failed (exit $$?)"
+          python3 -I bridges/hrm-bridge/hrm_bridge.py employees || echo "hrm-bridge failed (exit $$?)"
+          python3 -I bridges/crm-bridge/crm_bridge.py customers || echo "crm-bridge failed (exit $$?)"
+          if [ $$((n % $${MRP_EVERY:-12})) -eq 0 ]; then
+            python3 -I bridges/mrp-bridge/mrp_bridge.py run || echo "mrp-bridge failed (exit $$?)"
+          fi
+          n=$$((n + 1))
+          sleep "$${BRIDGE_INTERVAL:-300}"
+        done
+    volumes:
+      - ./bridges:/app/bridges:ro
+      - ./data:/data
+    networks: [proxy]
+
+networks:
+  proxy:
+    external: true

@@ -3,8 +3,11 @@
 
     python3 poc/openboxes/brand-war.py poc/openboxes/openboxes-kgarden.war
 
-* the header logo (assets/openboxes_logo_40x40.jpg, what `openboxes.logo.url` points at) and both
-  favicons become the KGF mark (brand/);
+* the header logo (assets/openboxes_logo_40x40.jpg, what `openboxes.logo.url` points at) becomes the
+  reverse KGF mark on charcoal and both favicons the KGF mark (brand/);
+* KGF brand style A (brand/kgf-brand.css: charcoal header, KGF orange for OpenBoxes blue, Prompt and
+  Sarabun) is appended to the stylesheets of the page layouts (css/openboxes.css) and of the React screens
+  (the main webpack/bundle.<hash>.css), once;
 * "OpenBoxes" in the screen texts (messages*.properties, used by the pages and the React screens) and in
   the compiled page templates (gsp_*.class: the browser tab title, the footer) becomes "KGF-Warehouse";
   "Powered by OpenBoxes" becomes "K Garden & Fence";
@@ -27,10 +30,13 @@ import zipfile
 HERE = pathlib.Path(__file__).resolve().parent
 BRAND = "KGF-Warehouse"
 FILES = {
-    "WEB-INF/classes/assets/openboxes_logo_40x40.jpg": HERE / "brand/kgf-mark-40.jpg",
+    "WEB-INF/classes/assets/openboxes_logo_40x40.jpg": HERE / "brand/kgf-mark-40-reverse.jpg",
     "WEB-INF/classes/assets/favicon.ico": HERE / "brand/favicon.ico",
     "images/favicon.ico": HERE / "brand/favicon.ico",
 }
+BRAND_CSS = HERE / "brand/kgf-brand.css"
+BRAND_CSS_MARK = b"/* KGF brand style A"
+BRAND_CSS_TARGET = re.compile(r"css/openboxes\.css|webpack/bundle\.[0-9a-f]+\.css")
 THAI = HERE / "i18n/messages_th.properties"
 THAI_PATH = "WEB-INF/classes/messages_th.properties"
 BASE_PATH = "WEB-INF/classes/messages.properties"
@@ -118,6 +124,17 @@ def main(war: str) -> None:
                 new = thai_base(english)
             elif re.fullmatch(r"WEB-INF/classes/messages(_[A-Za-z_]+)?\.properties", info.filename):
                 new = rebrand_messages(data)
+            elif BRAND_CSS_TARGET.fullmatch(info.filename):
+                # once; the font @import goes first (browsers ignore an @import after other rules), the rest last
+                if BRAND_CSS_MARK not in data:
+                    lines = BRAND_CSS.read_bytes().splitlines(keepends=True)
+                    imports = b"".join(l for l in lines if l.startswith(b"@import"))
+                    rest = b"".join(l for l in lines if not l.startswith(b"@import"))
+                    head = b""
+                    if data.startswith(b"@charset"):   # @charset must stay the very first rule
+                        head, _, data_rest = data.partition(b";")
+                        head, data = head + b";\n", data_rest.lstrip(b"\n")
+                    new = head + imports + data.rstrip(b"\n") + b"\n" + rest
             elif info.filename == "WEB-INF/classes/application.yml":
                 new = thai_config(data)
             elif info.filename.startswith("WEB-INF/classes/gsp_") and info.filename.endswith(".class") and b"OpenBoxes" in data:

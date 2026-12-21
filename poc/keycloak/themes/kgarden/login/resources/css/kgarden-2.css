@@ -1,4 +1,8 @@
-/* K Garden & Fence: KGF logo, light background, KGF orange (#f5a623) on near-black (#1f1f1f). */
+/* K Garden & Fence: KGF logo, light background, KGF orange (#f5a623) on near-black (#1f1f1f). - fonts per brand/README.md (style A 2026-12-21). */
+@import url("https://fonts.googleapis.com/css2?family=Prompt:wght@500;600&family=Sarabun:wght@400;500;600&display=swap");
+.login-pf body, .card-pf, .card-pf input, .card-pf button { font-family: "Sarabun", "Noto Sans Thai", -apple-system, "Segoe UI", sans-serif !important; }
+.card-pf h1, #kc-page-title, #kc-login { font-family: "Prompt", "Sarabun", "Noto Sans Thai", sans-serif !important; }
+.login-pf body { border-top: 3px solid #f5a623; }
 .login-pf body {
   background: #f6f5f2 none !important;
 }
@@ -33,14 +37,14 @@
   background: #f5a623 !important;
   border-color: #f5a623 !important;
   color: #1f1f1f !important;
-  font-weight: 700;
+  font-weight: 600;
   border-radius: 8px;
 }
 .card-pf .pf-c-button:hover, .card-pf .btn-primary:hover, #kc-login:hover {
   background: #e0921a !important;
   border-color: #e0921a !important;
 }
-.card-pf a { color: #b46d00 !important; }
+.card-pf a { color: #a35f00 !important; }
 .card-pf .pf-c-button.pf-m-control, .card-pf .pf-c-input-group button {
   background: #ffffff !important; border: 1px solid #d4d0c8 !important; color: #555 !important;
 }

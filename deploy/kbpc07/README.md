@@ -70,8 +70,8 @@ kgf-app list
 | ระบบ | URL | โฟลเดอร์ | ที่มา |
 |---|---|---|---|
 | KGF-CRM ลูกค้าสัมพันธ์ (Horilla CRM) | http://192.168.1.30:8008 | `/srv/apps/kgarden-crm` | upstream `6254a8a7` + `poc/crm/patches` 0001-0003 |
-| KGF-HR บุคคล (Horilla HR) | http://192.168.1.30:8009 | `/srv/apps/kgarden-hr` | upstream `df40aa1` + `poc/hrm/patches` 0001-0003 |
-| KGF-MRP วางแผนการผลิต (frePPLe 10) | http://192.168.1.30:8010 | `/srv/apps/kgarden-mrp` | upstream `0921b70` + `poc/mrp/patches` 0001-0002 |
+| KGF-HR บุคคล (Horilla HR) | http://192.168.1.30:8009 | `/srv/apps/kgarden-hr` | upstream `df40aa1` + `poc/hrm/patches` 0001-0004 |
+| KGF-MRP วางแผนการผลิต (frePPLe 10) | http://192.168.1.30:8010 | `/srv/apps/kgarden-mrp` | upstream `0921b70` + `poc/mrp/patches` 0001-0006 (image `kg4`) |
 
 ```bash
 # บน Mac: ต้นฉบับ = upstream + patches; สคริปต์ไม่ยอมถ้า patches ไม่ตรงกับ working copy

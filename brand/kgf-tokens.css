@@ -1,0 +1,31 @@
+/* KGF brand tokens: the one source of truth for every K Garden module (style A, decided 2026-12-21).
+   Copy the values into each module's own theme; do not invent new shades. See brand/README.md. */
+:root {
+  /* brand */
+  --kgf-orange: #f5a623;         /* the logo's orange: header stripe, active nav, icons, highlights */
+  --kgf-orange-hover: #e0921a;
+  --kgf-orange-strong: #d97f06;  /* buttons with white bold text */
+  --kgf-orange-text: #a35f00;    /* orange text and links on white (4.7:1) */
+  --kgf-charcoal: #1f1f1f;       /* the logo's black: header / sidebar, body text */
+  --kgf-cream: #fdf1dc;          /* selected rows, notices, badges (text #854f0b) */
+  --kgf-cream-text: #854f0b;
+
+  /* neutrals */
+  --kgf-page: #f6f5f2;           /* page behind white cards */
+  --kgf-surface: #ffffff;
+  --kgf-line: #e4e1db;
+  --kgf-text: #1f1f1f;
+  --kgf-muted: #5e5e5e;
+
+  /* status (on white) */
+  --kgf-good: #0f766e;
+  --kgf-watch: #b45309;
+  --kgf-bad: #c62828;
+
+  /* shape and type */
+  --kgf-radius: 8px;             /* controls; cards 12px */
+  --kgf-radius-card: 12px;
+  --kgf-header-height: 56px;
+  --kgf-font-heading: "Prompt", "Sarabun", "Noto Sans Thai", sans-serif;
+  --kgf-font-body: "Sarabun", "Noto Sans Thai", -apple-system, "Segoe UI", sans-serif;
+}

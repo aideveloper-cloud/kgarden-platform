@@ -1,4 +1,4 @@
-# KGF-MRP วางแผนการผลิต (frePPLe Community 10.0 + poc/mrp/patches 0001-0004) on KB-PC-07 (/srv/apps/kgarden-mrp).
+# KGF-MRP วางแผนการผลิต (frePPLe Community 10.0 + poc/mrp/patches 0001-0005) on KB-PC-07 (/srv/apps/kgarden-mrp).
 # Route: kgf-app route kgarden-mrp kgarden-mrp:80
 # Image built on the machine (amd64, compiles the C++ planning engine: ~15 min) from ./src = frePPLe's own
 # contrib/container/dockerfile + a source tarball of upstream 0921b70 with the patches (stage.sh modules).
@@ -25,9 +25,21 @@ services:
       TZ: Asia/Bangkok
     depends_on:
       db: { condition: service_healthy }
+      data-perms: { condition: service_completed_successfully }
     volumes:
       - ./data/logs:/var/log/frepple
     networks: [proxy, internal]
+
+  # frePPLe runs as uid 8000; without a writable /var/log/frepple the plan task hangs at 0% (2026-12-21)
+  data-perms:
+    image: kgarden/mrp:${MRP_TAG:-kg1}
+    platform: linux/amd64
+    pull_policy: never
+    user: "0:0"
+    entrypoint: ["chown", "-R", "8000:8000", "/var/log/frepple"]
+    volumes:
+      - ./data/logs:/var/log/frepple
+    network_mode: none
 
   db:
     image: postgres:16

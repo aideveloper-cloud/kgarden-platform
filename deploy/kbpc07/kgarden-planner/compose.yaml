@@ -5,8 +5,11 @@
 # The copy that runs inside ERPNext (/kgarden-planner) is the bundle in /srv/apps/kgarden-erp/planner-bundle.
 # Images built on the machine (amd64): web from ./web (Dockerfile.web + nginx.conf + dist built on the Mac),
 # api from ./src (the open-planner-studio checkout, committed HEAD).
+# 2026-12-21 (user): every module signs in through Keycloak. The standalone web has no sign-in, so it is off
+# (profile "standalone"; :8007 answers 502). People use the planner inside ERPNext (/kgarden-planner, tile PLANNER).
 services:
   web:
+    profiles: [standalone]
     build:
       context: ./web
       dockerfile: Dockerfile.web

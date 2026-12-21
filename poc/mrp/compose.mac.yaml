@@ -21,7 +21,7 @@ services:
     restart: unless-stopped
 
   web:
-    image: kgarden/frepple:10.0.0-kg5
+    image: kgarden/frepple:10.0.0-kg6
     depends_on:
       db:
         condition: service_healthy
